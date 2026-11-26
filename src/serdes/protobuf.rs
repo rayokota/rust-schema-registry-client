@@ -9,8 +9,8 @@ use crate::serdes::serde::{
     BaseDeserializer, BaseSerializer, FALLBACK_TYPE_CONFIG, FieldTransformer, FieldType,
     KAFKA_CLUSTER_ID_CONFIG, RuleContext, SchemaId, Serde, SerdeError, SerdeFormat, SerdeSchema,
     SerdeType, SerdeValue, SerializationContext, SubjectCacheKey, SubjectNameStrategyType,
-    get_executor, get_executors, load_associated_subject, parse_subject_name_strategy_type,
-    topic_name_strategy,
+    VARIANT_TYPE_NAME, get_executor, get_executors, load_associated_subject,
+    parse_subject_name_strategy_type, topic_name_strategy,
 };
 use crate::serdes::validation_rule::{
     ValidationRule, ValidationRuleError, ValidationRuleExecutor, ValidationRulesExecution,
@@ -1150,6 +1150,14 @@ async fn transform_field_value(
                 }
                 rebuild_value_type(ctx, &nested, value, new_value)
             }
+            // A variant is one value to a rule naming its field's tag, so it is handed over
+            // whole instead of the walk descending into its metadata and value.
+            Some(nested)
+                if nested.full_name() == VARIANT_TYPE_NAME
+                    && ctx.rule_tags_match_current_field() =>
+            {
+                transform_leaf(ctx, value).await
+            }
             Some(nested) => transform(ctx, &nested, value).await,
             None => Ok(value.clone()),
         },
@@ -2033,6 +2041,100 @@ mod tests {
         };
         let obj2: Author = deser.deserialize(&ser_ctx, &bytes).await.unwrap();
         assert_eq!(obj2, obj);
+    }
+
+    /// parity.ParityPlain read back with only its variant field.
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct VariantHolder {
+        #[prost(message, optional, tag = "3")]
+        data: Option<confluent::r#type::Variant>,
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// A tagged variant's metadata and value are each encrypted as bytes.
+    #[tokio::test]
+    async fn test_encryption_variant() {
+        LocalKmsDriver::register();
+
+        let client_conf = ClientConfig::new(vec!["mock://".to_string()]);
+        let client = MockSchemaRegistryClient::new(client_conf);
+        let rule_conf = HashMap::from([("secret".to_string(), "mysecret".to_string())]);
+        let ser_conf = SerializerConfig::new(
+            false,
+            Some(SchemaSelector::LatestVersion),
+            false,
+            false,
+            rule_conf.clone(),
+        );
+        let deser_conf = DeserializerConfig::new(None, false, rule_conf);
+        // The variant's metadata holds "name" and its value holds "alice".
+        let v = crate::serdes::variant::Variant::parse_json(r#"{"name":"alice"}"#).unwrap();
+        let mut obj = parity_pool_msg("parity.ParityPlain");
+        obj.set_field_by_name("data", parity_variant());
+        let rule = Rule {
+            name: "test-encrypt".to_string(),
+            doc: None,
+            kind: Some(Kind::Transform),
+            mode: Some(Mode::WriteRead),
+            r#type: "ENCRYPT".to_string(),
+            tags: Some(vec!["DATA".to_string()]),
+            params: Some(BTreeMap::from([
+                ("encrypt.kek.name".to_string(), "kek1".to_string()),
+                ("encrypt.kms.type".to_string(), "local-kms".to_string()),
+                ("encrypt.kms.key.id".to_string(), "mykey".to_string()),
+            ])),
+            expr: None,
+            on_success: None,
+            on_failure: Some("ERROR,NONE".to_string()),
+            disabled: None,
+        };
+        let rule_set = RuleSet {
+            migration_rules: None,
+            domain_rules: Some(vec![rule]),
+            encoding_rules: None,
+            enable_at: None,
+        };
+        let schema = Schema {
+            schema_type: Some("PROTOBUF".to_string()),
+            references: None,
+            metadata: None,
+            rule_set: Some(Box::new(rule_set)),
+            schema: schema_to_str(&obj.descriptor().parent_file()).unwrap(),
+        };
+        client
+            .register_schema("test-value", &schema, false)
+            .await
+            .unwrap();
+        let rule_registry = RuleRegistry::new();
+        rule_registry.register_executor(FieldEncryptionExecutor::<MockDekRegistryClient>::new(
+            FakeClock::new(0),
+        ));
+        let ser = ProtobufSerializer::with_reference_subject_name_strategy(
+            &client,
+            default_reference_subject_name_strategy,
+            Some(rule_registry.clone()),
+            ser_conf,
+        )
+        .unwrap();
+        let ser_ctx = SerializationContext {
+            topic: "test".to_string(),
+            serde_type: SerdeType::Value,
+            serde_format: SerdeFormat::Protobuf,
+            headers: None,
+        };
+        let bytes = ser.serialize(&ser_ctx, &obj).await.unwrap();
+        assert!(!contains(&bytes, b"name"), "metadata written in plaintext");
+        assert!(!contains(&bytes, b"alice"), "value written in plaintext");
+
+        let deser =
+            ProtobufDeserializer::new(&client, Some(rule_registry.clone()), deser_conf).unwrap();
+        let obj2: VariantHolder = deser.deserialize(&ser_ctx, &bytes).await.unwrap();
+        let data = obj2.data.expect("variant present");
+        assert_eq!(data.metadata, v.metadata_bytes());
+        assert_eq!(data.value, v.value_bytes());
     }
 
     #[tokio::test]

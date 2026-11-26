@@ -8,12 +8,16 @@ use crate::rules::encryption::{get_kms_client, get_kms_driver, register_kms_clie
 use crate::serdes::serde::SerdeError::{Rest, Rule};
 use crate::serdes::serde::{
     FieldRuleExecutor, FieldType, RuleBase, RuleContext, RuleExecutor, SerdeError, SerdeValue,
+    VARIANT_TYPE_NAME,
 };
+use apache_avro::types::Value as AvroValue;
 use async_trait::async_trait;
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use byteorder::{BigEndian, ByteOrder, ReadBytesExt};
 use log::warn;
+use prost_reflect::ReflectMessage;
+use prost_reflect::Value as ProtobufValue;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
 use tink_aead::{AES_GCM_KEY_VERSION, AES_GCM_TYPE_URL};
@@ -914,9 +918,74 @@ impl<T: Client + Clone + Sync + 'static> FieldRuleExecutor for FieldEncryptionEx
     ) -> Result<SerdeValue, SerdeError> {
         let transform = self.executor.new_transform(ctx)?;
         let field_ctx = ctx.current_field().expect("no field context");
-        transform
-            .transform(ctx, field_ctx.get_field_type(), field_value)
-            .await
+        let field_type = field_ctx.get_field_type();
+        // A variant arrives whole; its metadata and value are each encrypted as bytes.
+        if field_type == FieldType::Record
+            && let Some(parts) = variant_parts(field_value)
+        {
+            let mut transformed = Vec::with_capacity(parts.len());
+            for (name, part) in parts {
+                let part = transform.transform(ctx, FieldType::Bytes, &part).await?;
+                transformed.push((name, part));
+            }
+            return Ok(rebuild_variant(field_value, transformed));
+        }
+        transform.transform(ctx, field_type, field_value).await
+    }
+}
+
+const VARIANT_FIELDS: [&str; 2] = ["metadata", "value"];
+
+/// The bytes fields of a variant, in order: an Avro record of exactly `metadata` and `value`
+/// bytes, or a Protobuf `confluent.type.Variant`.
+fn variant_parts(value: &SerdeValue) -> Option<Vec<(String, SerdeValue)>> {
+    match value {
+        SerdeValue::Avro(AvroValue::Record(fields)) => {
+            let is_variant = fields.len() == VARIANT_FIELDS.len()
+                && fields.iter().all(|(name, v)| {
+                    VARIANT_FIELDS.contains(&name.as_str()) && matches!(v, AvroValue::Bytes(_))
+                })
+                && fields[0].0 != fields[1].0;
+            is_variant.then(|| {
+                fields
+                    .iter()
+                    .map(|(name, v)| (name.clone(), SerdeValue::Avro(v.clone())))
+                    .collect()
+            })
+        }
+        SerdeValue::Protobuf(ProtobufValue::Message(msg))
+            if msg.descriptor().full_name() == VARIANT_TYPE_NAME =>
+        {
+            VARIANT_FIELDS
+                .iter()
+                .map(|name| {
+                    let v = msg.get_field_by_name(name)?;
+                    matches!(v.as_ref(), ProtobufValue::Bytes(_))
+                        .then(|| (name.to_string(), SerdeValue::Protobuf(v.into_owned())))
+                })
+                .collect()
+        }
+        _ => None,
+    }
+}
+
+/// `variant` with its bytes fields replaced by `parts`.
+fn rebuild_variant(variant: &SerdeValue, parts: Vec<(String, SerdeValue)>) -> SerdeValue {
+    match variant {
+        SerdeValue::Avro(_) => SerdeValue::Avro(AvroValue::Record(
+            parts
+                .into_iter()
+                .map(|(name, part)| (name, AvroValue::Bytes(part.as_bytes())))
+                .collect(),
+        )),
+        SerdeValue::Protobuf(ProtobufValue::Message(msg)) => {
+            let mut msg = msg.clone();
+            for (name, part) in parts {
+                msg.set_field_by_name(&name, ProtobufValue::Bytes(part.as_bytes().into()));
+            }
+            SerdeValue::Protobuf(ProtobufValue::Message(msg))
+        }
+        other => other.clone(),
     }
 }
 

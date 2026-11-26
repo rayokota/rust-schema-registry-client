@@ -8,8 +8,8 @@ use crate::serdes::serde::{
     BaseDeserializer, BaseSerializer, FALLBACK_TYPE_CONFIG, FieldTransformer, FieldType,
     KAFKA_CLUSTER_ID_CONFIG, RuleContext, SchemaId, Serde, SerdeError, SerdeFormat, SerdeSchema,
     SerdeType, SerdeValue, SerializationContext, SubjectCacheKey, SubjectNameStrategyType,
-    get_executor, get_executors, load_associated_subject, parse_subject_name_strategy_type,
-    topic_name_strategy,
+    VARIANT_TYPE_NAME, get_executor, get_executors, load_associated_subject,
+    parse_subject_name_strategy_type, topic_name_strategy,
 };
 use crate::serdes::validation_rule::{
     VALIDATION_RULES_PROP, ValidationRule, ValidationRuleError, ValidationRuleExecutor,
@@ -844,7 +844,11 @@ async fn transform(
             }
         }
         apache_avro::Schema::Record(record) => {
-            if let Value::Record(fields) = message {
+            // A variant is one value to a rule naming its field's tag, so the leaf below hands it
+            // over whole instead of the walk descending into its metadata and value.
+            let whole_variant = record.name.fullname(None) == VARIANT_TYPE_NAME
+                && ctx.rule_tags_match_current_field();
+            if !whole_variant && let Value::Record(fields) = message {
                 let mut result = Vec::with_capacity(fields.len());
                 for field in fields {
                     let field = transform_field_with_ctx(ctx, record, names, field, fields).await?;
@@ -1386,6 +1390,7 @@ mod tests {
     use crate::rules::jsonata::jsonata_executor::JsonataExecutor;
     use crate::serdes::config::SchemaSelector;
     use crate::serdes::serde::{SerdeFormat, SerdeHeaders, header_schema_id_serializer};
+    use crate::serdes::variant::Variant;
     use apache_avro::types::Value::{Record, Union};
     use std::collections::BTreeMap;
     use std::sync::Arc;
@@ -3802,6 +3807,128 @@ mod tests {
         } else {
             unreachable!();
         }
+    }
+
+    /// Registers `schema_str` with an ENCRYPT rule on PII, serializes `obj` and reads it back.
+    async fn encryption_round_trip(schema_str: &str, obj: Value) -> (Vec<u8>, Value) {
+        LocalKmsDriver::register();
+
+        let client_conf = ClientConfig::new(vec!["mock://".to_string()]);
+        let client = MockSchemaRegistryClient::new(client_conf);
+        let rule_conf = HashMap::from([("secret".to_string(), "mysecret".to_string())]);
+        let ser_conf = SerializerConfig::new(
+            false,
+            Some(SchemaSelector::LatestVersion),
+            false,
+            false,
+            rule_conf,
+        );
+        let rule = Rule {
+            name: "test-encrypt".to_string(),
+            doc: None,
+            kind: Some(Kind::Transform),
+            mode: Some(Mode::WriteRead),
+            r#type: "ENCRYPT".to_string(),
+            tags: Some(vec!["PII".to_string()]),
+            params: Some(BTreeMap::from([
+                ("encrypt.kek.name".to_string(), "kek1".to_string()),
+                ("encrypt.kms.type".to_string(), "local-kms".to_string()),
+                ("encrypt.kms.key.id".to_string(), "mykey".to_string()),
+            ])),
+            expr: None,
+            on_success: None,
+            on_failure: Some("ERROR,NONE".to_string()),
+            disabled: None,
+        };
+        let rule_set = RuleSet {
+            migration_rules: None,
+            domain_rules: Some(vec![rule]),
+            encoding_rules: None,
+            enable_at: None,
+        };
+        let schema = Schema {
+            schema_type: Some("AVRO".to_string()),
+            references: None,
+            metadata: None,
+            rule_set: Some(Box::new(rule_set)),
+            schema: schema_str.to_string(),
+        };
+        client
+            .register_schema("test-value", &schema, false)
+            .await
+            .unwrap();
+        let rule_registry = RuleRegistry::new();
+        rule_registry.register_executor(FieldEncryptionExecutor::<MockDekRegistryClient>::new(
+            FakeClock::new(0),
+        ));
+        let ser =
+            AvroSerializer::new(&client, None, Some(rule_registry.clone()), ser_conf).unwrap();
+        let ser_ctx = SerializationContext {
+            topic: "test".to_string(),
+            serde_type: SerdeType::Value,
+            serde_format: SerdeFormat::Avro,
+            headers: None,
+        };
+        let bytes = ser.serialize(&ser_ctx, obj).await.unwrap();
+        let deser = AvroDeserializer::new(
+            &client,
+            Some(rule_registry.clone()),
+            DeserializerConfig::default(),
+        )
+        .unwrap();
+        let obj2 = deser.deserialize(&ser_ctx, &bytes).await.unwrap();
+        (bytes, obj2.value)
+    }
+
+    const VARIANT_SCHEMA: &str = r#"{"type": "record", "name": "confluent.type.Variant",
+        "logicalType": "variant", "fields": [
+            {"name": "metadata", "type": "bytes"}, {"name": "value", "type": "bytes"}]}"#;
+
+    /// A variant whose metadata holds "name" and whose value holds "alice".
+    fn variant_record() -> Value {
+        let v = Variant::parse_json(r#"{"name":"alice"}"#).unwrap();
+        Record(vec![
+            (
+                "metadata".to_string(),
+                Value::Bytes(v.metadata_bytes().to_vec()),
+            ),
+            ("value".to_string(), Value::Bytes(v.value_bytes().to_vec())),
+        ])
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// A tagged variant's metadata and value are each encrypted as bytes.
+    #[tokio::test]
+    async fn test_encryption_variant() {
+        let schema_str = format!(
+            r#"{{"type": "record", "name": "User", "namespace": "example.avro", "fields": [
+                {{"name": "payload", "confluent:tags": ["PII"], "type": {VARIANT_SCHEMA}}}]}}"#
+        );
+        let obj = Record(vec![("payload".to_string(), variant_record())]);
+        let (bytes, obj2) = encryption_round_trip(&schema_str, obj.clone()).await;
+        assert!(!contains(&bytes, b"name"), "metadata written in plaintext");
+        assert!(!contains(&bytes, b"alice"), "value written in plaintext");
+        assert_eq!(obj2, obj);
+    }
+
+    #[tokio::test]
+    async fn test_encryption_variant_in_union() {
+        let schema_str = format!(
+            r#"{{"type": "record", "name": "User", "namespace": "example.avro", "fields": [
+                {{"name": "payload", "confluent:tags": ["PII"],
+                  "type": ["null", "string", {VARIANT_SCHEMA}]}}]}}"#
+        );
+        let obj = Record(vec![(
+            "payload".to_string(),
+            Union(2, Box::new(variant_record())),
+        )]);
+        let (bytes, obj2) = encryption_round_trip(&schema_str, obj.clone()).await;
+        assert!(!contains(&bytes, b"name"), "metadata written in plaintext");
+        assert!(!contains(&bytes, b"alice"), "value written in plaintext");
+        assert_eq!(obj2, obj);
     }
 
     #[tokio::test]

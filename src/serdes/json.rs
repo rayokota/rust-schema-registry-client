@@ -770,7 +770,15 @@ async fn transform(
         if all_of.is_some() || any_of.is_some() || one_of.is_some() {
             let mut current = message.clone();
             if let Some(subschemas) = all_of {
+                // An empty conjunct adds no constraint, so it is skipped when another conjunct
+                // gives a type; otherwise it is walked, and the field is treated as a variant.
+                let typed = subschemas
+                    .iter()
+                    .any(|s| is_concrete(resolve_references(s, ref_resolver)));
                 for subschema in subschemas {
+                    if typed && is_empty_schema(resolve_references(subschema, ref_resolver)) {
+                        continue;
+                    }
                     current = transform(ctx, subschema, ref_registry, ref_resolver, path, &current)
                         .await?;
                 }
@@ -871,8 +879,14 @@ async fn transform(
             return Ok(Value::Object(new_message));
         }
     }
+    // An empty schema lands here too, as Any, so an executor can reject it; a null value has
+    // nothing to transform.
+    let field_type = get_type(schema);
+    if field_type == FieldType::Any && message.is_null() {
+        return Ok(message.clone());
+    }
     if let Some(field_ctx) = ctx.current_field() {
-        field_ctx.set_field_type(get_type(schema));
+        field_ctx.set_field_type(field_type);
         let rule_tags = ctx
             .rule
             .tags
@@ -1256,7 +1270,100 @@ fn validate_subschema(subschema: &Value, message: &Value, ref_registry: &Registr
     }
 }
 
+/// Keywords that constrain a value. A schema with none of them accepts any value.
+const CONSTRAINT_KEYWORDS: &[&str] = &[
+    "type",
+    "enum",
+    "const",
+    "properties",
+    "patternProperties",
+    "additionalProperties",
+    "propertyNames",
+    "required",
+    "minProperties",
+    "maxProperties",
+    "dependencies",
+    "dependentRequired",
+    "dependentSchemas",
+    "unevaluatedProperties",
+    "items",
+    "prefixItems",
+    "additionalItems",
+    "contains",
+    "minContains",
+    "maxContains",
+    "minItems",
+    "maxItems",
+    "uniqueItems",
+    "unevaluatedItems",
+    "minLength",
+    "maxLength",
+    "pattern",
+    "format",
+    "multipleOf",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "allOf",
+    "anyOf",
+    "oneOf",
+    "not",
+    "if",
+    "then",
+    "else",
+    "$ref",
+    "$dynamicRef",
+    "$recursiveRef",
+];
+
+/// Whether `schema` accepts any value: `true`, or `{}` with at most annotations.
+fn is_empty_schema(schema: &Value) -> bool {
+    match schema {
+        Value::Bool(b) => *b,
+        Value::Object(map) => !map
+            .keys()
+            .any(|k| CONSTRAINT_KEYWORDS.contains(&k.as_str())),
+        _ => false,
+    }
+}
+
+/// Whether `schema` gives a type, unlike an empty, not, conditional or false schema, or a
+/// reference left unresolved.
+fn is_concrete(schema: &Value) -> bool {
+    let Value::Object(map) = schema else {
+        return false;
+    };
+    map.keys().any(|k| {
+        CONSTRAINT_KEYWORDS.contains(&k.as_str())
+            && !matches!(k.as_str(), "not" | "if" | "then" | "else" | "$ref")
+    })
+}
+
+/// Follows `$ref`s to the schema they name. One that does not resolve, or that leads back
+/// to itself, is returned as it is.
+fn resolve_references<'r>(schema: &'r Value, resolver: &Resolver<'r>) -> &'r Value {
+    let mut schema = schema;
+    let mut resolver = resolver.clone();
+    let mut seen = HashSet::new();
+    while let Some(Value::String(reference)) = schema.get("$ref") {
+        if !seen.insert(schema as *const Value) {
+            break;
+        }
+        let Ok(resolved) = resolver.lookup(reference) else {
+            break;
+        };
+        let (contents, next, _) = resolved.into_inner();
+        schema = contents;
+        resolver = next;
+    }
+    schema
+}
+
 fn get_type(schema: &Value) -> FieldType {
+    if is_empty_schema(schema) {
+        return FieldType::Any;
+    }
     let mut schema_type = "null";
     if let Value::Object(schema) = schema {
         // `const` takes any JSON value and `enum` is always an array, so both are matched
@@ -2649,6 +2756,226 @@ mod tests {
         .unwrap();
 
         let obj2 = deser.deserialize(&ser_ctx, &bytes).await.unwrap();
+        assert_eq!(obj2, obj);
+    }
+
+    /// Registers `schema_str` with an ENCRYPT rule on `tag`, serializes `obj` and reads it back.
+    async fn encryption_round_trip(
+        schema_str: &str,
+        tag: &str,
+        obj: &Value,
+    ) -> Result<(Vec<u8>, Value), SerdeError> {
+        LocalKmsDriver::register();
+
+        let client_conf = ClientConfig::new(vec!["mock://".to_string()]);
+        let client = MockSchemaRegistryClient::new(client_conf);
+        let rule_conf = HashMap::from([("secret".to_string(), "mysecret".to_string())]);
+        let ser_conf = SerializerConfig::new(
+            false,
+            Some(SchemaSelector::LatestVersion),
+            false,
+            true,
+            rule_conf,
+        );
+        let rule = Rule {
+            name: "test-encrypt".to_string(),
+            doc: None,
+            kind: Some(Kind::Transform),
+            mode: Some(Mode::WriteRead),
+            r#type: "ENCRYPT".to_string(),
+            tags: Some(vec![tag.to_string()]),
+            params: Some(BTreeMap::from([
+                ("encrypt.kek.name".to_string(), "kek1".to_string()),
+                ("encrypt.kms.type".to_string(), "local-kms".to_string()),
+                ("encrypt.kms.key.id".to_string(), "mykey".to_string()),
+            ])),
+            expr: None,
+            on_success: None,
+            on_failure: Some("ERROR,NONE".to_string()),
+            disabled: None,
+        };
+        let rule_set = RuleSet {
+            migration_rules: None,
+            domain_rules: Some(vec![rule]),
+            encoding_rules: None,
+            enable_at: None,
+        };
+        let schema = Schema {
+            schema_type: Some("JSON".to_string()),
+            references: None,
+            metadata: None,
+            rule_set: Some(Box::new(rule_set)),
+            schema: schema_str.to_string(),
+        };
+        client
+            .register_schema("test-value", &schema, false)
+            .await
+            .unwrap();
+        let rule_registry = RuleRegistry::new();
+        rule_registry.register_executor(FieldEncryptionExecutor::<MockDekRegistryClient>::new(
+            FakeClock::new(0),
+        ));
+        let ser =
+            JsonSerializer::new(&client, None, Some(rule_registry.clone()), ser_conf).unwrap();
+        let ser_ctx = SerializationContext {
+            topic: "test".to_string(),
+            serde_type: SerdeType::Value,
+            serde_format: SerdeFormat::Json,
+            headers: None,
+        };
+        let bytes = ser.serialize(&ser_ctx, obj.clone()).await?;
+        let deser = JsonDeserializer::new(
+            &client,
+            Some(rule_registry.clone()),
+            DeserializerConfig::default(),
+        )
+        .unwrap();
+        let obj2 = deser.deserialize(&ser_ctx, &bytes).await?;
+        Ok((bytes, obj2))
+    }
+
+    fn variant_schema(profile_schema: &str) -> String {
+        format!(
+            r#"{{"type": "object", "properties": {{"id": {{"type": "string"}}, "profile": {profile_schema}}}}}"#
+        )
+    }
+
+    fn variant_message(profile: &str) -> Value {
+        serde_json::from_str(&format!(r#"{{"id": "1", "profile": {profile}}}"#)).unwrap()
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// A variant (an empty schema) has no type to encrypt as, so a tagged one is rejected
+    /// rather than written in plaintext.
+    async fn assert_variant_encryption_rejected(profile_schema: &str, profile: &str) {
+        let result = encryption_round_trip(
+            &variant_schema(profile_schema),
+            "PII",
+            &variant_message(profile),
+        )
+        .await;
+        let err = result.expect_err("a tagged variant must not be written");
+        assert!(
+            err.to_string().contains("unsupported field type ANY"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_encryption_variant_rejected() {
+        assert_variant_encryption_rejected(
+            r#"{"confluent:tags": ["PII"]}"#,
+            r#"{"ssn": "123-45-6789"}"#,
+        )
+        .await;
+    }
+
+    /// The nullable shape Flink emits for VARIANT.
+    #[tokio::test]
+    async fn test_encryption_nullable_variant_rejected() {
+        let schema = r#"{"anyOf": [{"type": "null"}, {}], "confluent:tags": ["PII"]}"#;
+        for profile in [r#"{"ssn": "123-45-6789"}"#, r#""123-45-6789""#, "42", "[1]"] {
+            assert_variant_encryption_rejected(schema, profile).await;
+        }
+    }
+
+    /// A tag on an object does not reach its properties, so the variant is left as is, like
+    /// its string sibling.
+    #[tokio::test]
+    async fn test_encryption_variant_in_tagged_object_left_alone() {
+        let obj = variant_message(r#"{"name": "bob", "extra": {"ssn": "123-45-6789"}}"#);
+        let (bytes, obj2) = encryption_round_trip(
+            &variant_schema(
+                r#"{"type": "object", "confluent:tags": ["PII"], "properties": {"name": {"type": "string"}, "extra": {}}}"#,
+            ),
+            "PII",
+            &obj,
+        )
+        .await
+        .unwrap();
+        assert!(contains(&bytes, b"123-45-6789"));
+        assert!(contains(&bytes, b"bob"));
+        assert_eq!(obj2, obj);
+    }
+
+    #[tokio::test]
+    async fn test_encryption_variant_in_tagged_array_rejected() {
+        assert_variant_encryption_rejected(
+            r#"{"type": "array", "confluent:tags": ["PII"], "items": {}}"#,
+            r#"[{"ssn": "123-45-6789"}]"#,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_encryption_variant_in_combined_rejected() {
+        assert_variant_encryption_rejected(
+            r#"{"anyOf": [{}, {"type": "string"}], "confluent:tags": ["PII"]}"#,
+            r#"{"ssn": "123-45-6789"}"#,
+        )
+        .await;
+    }
+
+    /// Neither conjunct gives a type, so the field is still a variant.
+    #[tokio::test]
+    async fn test_encryption_variant_all_of_not_null_rejected() {
+        assert_variant_encryption_rejected(
+            r#"{"allOf": [{}, {"not": {"type": "null"}}], "confluent:tags": ["PII"]}"#,
+            r#"{"ssn": "123-45-6789"}"#,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_encryption_variant_null_allowed() {
+        let obj = variant_message("null");
+        let (_, obj2) = encryption_round_trip(
+            &variant_schema(r#"{"confluent:tags": ["PII"]}"#),
+            "PII",
+            &obj,
+        )
+        .await
+        .unwrap();
+        assert_eq!(obj2, obj);
+    }
+
+    #[tokio::test]
+    async fn test_encryption_variant_with_other_tag_allowed() {
+        let obj = variant_message(r#"{"ssn": "123-45-6789"}"#);
+        let (_, obj2) = encryption_round_trip(
+            &variant_schema(r#"{"confluent:tags": ["PII"]}"#),
+            "PII2",
+            &obj,
+        )
+        .await
+        .unwrap();
+        assert_eq!(obj2, obj);
+    }
+
+    /// An empty conjunct adds no constraint, so the string conjunct decides the type.
+    #[tokio::test]
+    async fn test_encryption_empty_conjunct() {
+        let obj = variant_message(r#""secret""#);
+        let (bytes, obj2) = encryption_round_trip(
+            &variant_schema(r#"{"allOf": [{}, {"type": "string"}], "confluent:tags": ["PII"]}"#),
+            "PII",
+            &obj,
+        )
+        .await
+        .unwrap();
+        assert!(!contains(&bytes, b"secret"));
+        assert_eq!(obj2, obj);
+    }
+
+    #[tokio::test]
+    async fn test_encryption_empty_conjunct_by_reference() {
+        let schema = r##"{"type": "object", "definitions": {"Any": {}}, "properties": {"id": {"type": "string"}, "profile": {"allOf": [{"$ref": "#/definitions/Any"}, {"type": "string"}], "confluent:tags": ["PII"]}}}"##;
+        let obj = variant_message(r#""secret""#);
+        let (bytes, obj2) = encryption_round_trip(schema, "PII", &obj).await.unwrap();
+        assert!(!contains(&bytes, b"secret"));
         assert_eq!(obj2, obj);
     }
 

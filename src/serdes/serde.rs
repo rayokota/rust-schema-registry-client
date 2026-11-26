@@ -1267,6 +1267,10 @@ impl RuleAction for NoneAction {
     }
 }
 
+/// The full name of a variant: an Avro record or a Protobuf message holding the `metadata` and
+/// `value` bytes.
+pub const VARIANT_TYPE_NAME: &str = "confluent.type.Variant";
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum FieldType {
     Record,
@@ -1283,6 +1287,8 @@ pub enum FieldType {
     Double,
     Boolean,
     Null,
+    /// A value of any type: a JSON Schema field with an empty schema (a variant).
+    Any,
 }
 
 impl Display for FieldType {
@@ -1302,6 +1308,7 @@ impl Display for FieldType {
             FieldType::Double => write!(f, "DOUBLE"),
             FieldType::Boolean => write!(f, "BOOLEAN"),
             FieldType::Null => write!(f, "NULL"),
+            FieldType::Any => write!(f, "ANY"),
         }
     }
 }
@@ -1431,6 +1438,14 @@ impl RuleContext {
 
     pub fn current_field(&self) -> Option<&FieldContext> {
         self.field_contexts.last()
+    }
+
+    /// Whether the rule names tags and the current field carries one of them.
+    pub(crate) fn rule_tags_match_current_field(&self) -> bool {
+        let (Some(rule_tags), Some(field_ctx)) = (&self.rule.tags, self.current_field()) else {
+            return false;
+        };
+        rule_tags.iter().any(|t| field_ctx.tags.contains(t))
     }
 
     pub fn enter_field(
