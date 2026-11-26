@@ -1100,6 +1100,9 @@ async fn transform_field_value(
                             rebuild_value_type(ctx, nested, item, new_value)?
                         }
                     }
+                    (Some(nested), Value::Message(_)) if is_whole_variant(ctx, nested) => {
+                        transform_variant(ctx, item).await?
+                    }
                     (Some(nested), Value::Message(_)) => transform(ctx, nested, item).await?,
                     _ => transform_leaf(ctx, item).await?,
                 };
@@ -1122,17 +1125,20 @@ async fn transform_field_value(
                 // Same leaf reasoning as the list arm: a map of decimals or timestamps holds
                 // single values, so descending into value/scale would leave the rule's result
                 // unwritten and the field unchanged with no error.
-                let entry =
-                    if is_cel_leaf_message(&value_kind) && matches!(entry, Value::Message(_)) {
-                        let new_value = transform_leaf(ctx, entry).await?;
-                        if ctx.rule.kind == Some(Kind::Condition) {
-                            entry.clone()
-                        } else {
-                            rebuild_value_type(ctx, &value_kind, entry, new_value)?
-                        }
+                let entry = if is_cel_leaf_message(&value_kind)
+                    && matches!(entry, Value::Message(_))
+                {
+                    let new_value = transform_leaf(ctx, entry).await?;
+                    if ctx.rule.kind == Some(Kind::Condition) {
+                        entry.clone()
                     } else {
-                        transform(ctx, &value_kind, entry).await?
-                    };
+                        rebuild_value_type(ctx, &value_kind, entry, new_value)?
+                    }
+                } else if is_whole_variant(ctx, &value_kind) && matches!(entry, Value::Message(_)) {
+                    transform_variant(ctx, entry).await?
+                } else {
+                    transform(ctx, &value_kind, entry).await?
+                };
                 result.insert(key.clone(), entry);
             }
             Ok(Value::Map(result))
@@ -1150,19 +1156,31 @@ async fn transform_field_value(
                 }
                 rebuild_value_type(ctx, &nested, value, new_value)
             }
-            // A variant is one value to a rule naming its field's tag, so it is handed over
-            // whole instead of the walk descending into its metadata and value.
-            Some(nested)
-                if nested.full_name() == VARIANT_TYPE_NAME
-                    && ctx.rule_tags_match_current_field() =>
-            {
-                transform_leaf(ctx, value).await
-            }
+            Some(nested) if is_whole_variant(ctx, &nested) => transform_variant(ctx, value).await,
             Some(nested) => transform(ctx, &nested, value).await,
             None => Ok(value.clone()),
         },
         value => transform_leaf(ctx, value).await,
     }
+}
+
+/// Whether a variant (singular, repeated element or map value) is one value to the rule rather
+/// than a message to descend into: it is when the rule names its field's tag.
+fn is_whole_variant(ctx: &RuleContext, desc: &MessageDescriptor) -> bool {
+    desc.full_name() == VARIANT_TYPE_NAME && ctx.rule_tags_match_current_field()
+}
+
+/// Hands a variant to the field transform as one value, typed Record (a map field is typed Map).
+async fn transform_variant(ctx: &mut RuleContext, value: &Value) -> Result<Value, SerdeError> {
+    if let Some(field_ctx) = ctx.current_field() {
+        field_ctx.set_field_type(FieldType::Record);
+    }
+    let new_value = transform_leaf(ctx, value).await?;
+    if ctx.rule.kind == Some(Kind::Condition) {
+        // A verdict on the value, not a replacement for it.
+        return Ok(value.clone());
+    }
+    Ok(new_value)
 }
 
 /// Hands a leaf value to the field transform, when the rule's tags overlap the field's.
@@ -2050,13 +2068,31 @@ mod tests {
         data: Option<confluent::r#type::Variant>,
     }
 
+    /// parity.VariantContainers read back.
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct VariantContainersHolder {
+        #[prost(message, repeated, tag = "1")]
+        items: Vec<confluent::r#type::Variant>,
+        #[prost(map = "string, message", tag = "2")]
+        by_key: HashMap<String, confluent::r#type::Variant>,
+    }
+
     fn contains(haystack: &[u8], needle: &[u8]) -> bool {
         haystack.windows(needle.len()).any(|w| w == needle)
     }
 
-    /// A tagged variant's metadata and value are each encrypted as bytes.
-    #[tokio::test]
-    async fn test_encryption_variant() {
+    /// The variant `parity_variant` holds: its metadata holds "name" and its value "alice".
+    fn expected_variant() -> confluent::r#type::Variant {
+        let v = crate::serdes::variant::Variant::parse_json(r#"{"name":"alice"}"#).unwrap();
+        confluent::r#type::Variant {
+            metadata: v.metadata_bytes().to_vec(),
+            value: v.value_bytes().to_vec(),
+        }
+    }
+
+    /// Registers `obj`'s schema with an ENCRYPT rule on DATA, serializes `obj`, checks no
+    /// variant plaintext is written, and reads it back.
+    async fn variant_encryption_round_trip<M: prost::Message + Default>(obj: DynamicMessage) -> M {
         LocalKmsDriver::register();
 
         let client_conf = ClientConfig::new(vec!["mock://".to_string()]);
@@ -2070,10 +2106,6 @@ mod tests {
             rule_conf.clone(),
         );
         let deser_conf = DeserializerConfig::new(None, false, rule_conf);
-        // The variant's metadata holds "name" and its value holds "alice".
-        let v = crate::serdes::variant::Variant::parse_json(r#"{"name":"alice"}"#).unwrap();
-        let mut obj = parity_pool_msg("parity.ParityPlain");
-        obj.set_field_by_name("data", parity_variant());
         let rule = Rule {
             name: "test-encrypt".to_string(),
             doc: None,
@@ -2131,10 +2163,44 @@ mod tests {
 
         let deser =
             ProtobufDeserializer::new(&client, Some(rule_registry.clone()), deser_conf).unwrap();
-        let obj2: VariantHolder = deser.deserialize(&ser_ctx, &bytes).await.unwrap();
-        let data = obj2.data.expect("variant present");
-        assert_eq!(data.metadata, v.metadata_bytes());
-        assert_eq!(data.value, v.value_bytes());
+        deser.deserialize(&ser_ctx, &bytes).await.unwrap()
+    }
+
+    /// A tagged variant's metadata and value are each encrypted as bytes.
+    #[tokio::test]
+    async fn test_encryption_variant() {
+        let mut obj = parity_pool_msg("parity.ParityPlain");
+        obj.set_field_by_name("data", parity_variant());
+        let obj2: VariantHolder = variant_encryption_round_trip(obj).await;
+        assert_eq!(obj2.data, Some(expected_variant()));
+    }
+
+    #[tokio::test]
+    async fn test_encryption_repeated_variant() {
+        let mut obj = parity_pool_msg("parity.VariantContainers");
+        obj.set_field_by_name(
+            "items",
+            prost_reflect::Value::List(vec![parity_variant(), parity_variant()]),
+        );
+        let obj2: VariantContainersHolder = variant_encryption_round_trip(obj).await;
+        assert_eq!(obj2.items, vec![expected_variant(), expected_variant()]);
+    }
+
+    #[tokio::test]
+    async fn test_encryption_map_variant() {
+        let mut obj = parity_pool_msg("parity.VariantContainers");
+        obj.set_field_by_name(
+            "by_key",
+            prost_reflect::Value::Map(HashMap::from([(
+                prost_reflect::MapKey::String("k".to_string()),
+                parity_variant(),
+            )])),
+        );
+        let obj2: VariantContainersHolder = variant_encryption_round_trip(obj).await;
+        assert_eq!(
+            obj2.by_key,
+            HashMap::from([("k".to_string(), expected_variant())])
+        );
     }
 
     #[tokio::test]

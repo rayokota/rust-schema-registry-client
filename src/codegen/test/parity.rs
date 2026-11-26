@@ -77,3 +77,18 @@ pub struct ValueTypeNested {
     #[prost(message, optional, tag = "1")]
     pub inner: ::core::option::Option<super::confluent::r#type::Decimal>,
 }
+/// Variants in a repeated field and as map values, for field encryption.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(::prost_reflect::ReflectMessage)]
+#[prost_reflect(message_name = "parity.VariantContainers")]
+#[prost_reflect(descriptor_pool = "crate::TEST_DESCRIPTOR_POOL")]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct VariantContainers {
+    #[prost(message, repeated, tag = "1")]
+    pub items: ::prost::alloc::vec::Vec<super::confluent::r#type::Variant>,
+    #[prost(map = "string, message", tag = "2")]
+    pub by_key: ::std::collections::HashMap<
+        ::prost::alloc::string::String,
+        super::confluent::r#type::Variant,
+    >,
+}
