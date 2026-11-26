@@ -3932,6 +3932,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_encryption_variant_in_array() {
+        let schema_str = format!(
+            r#"{{"type": "record", "name": "User", "namespace": "example.avro", "fields": [
+                {{"name": "payload", "confluent:tags": ["PII"],
+                  "type": {{"type": "array", "items": {VARIANT_SCHEMA}}}}}]}}"#
+        );
+        let obj = Record(vec![(
+            "payload".to_string(),
+            Value::Array(vec![variant_record(), variant_record()]),
+        )]);
+        let (bytes, obj2) = encryption_round_trip(&schema_str, obj.clone()).await;
+        assert!(!contains(&bytes, b"name"), "metadata written in plaintext");
+        assert!(!contains(&bytes, b"alice"), "value written in plaintext");
+        assert_eq!(obj2, obj);
+    }
+
+    #[tokio::test]
+    async fn test_encryption_variant_in_map() {
+        let schema_str = format!(
+            r#"{{"type": "record", "name": "User", "namespace": "example.avro", "fields": [
+                {{"name": "payload", "confluent:tags": ["PII"],
+                  "type": {{"type": "map", "values": {VARIANT_SCHEMA}}}}}]}}"#
+        );
+        let obj = Record(vec![(
+            "payload".to_string(),
+            Value::Map(HashMap::from([("k".to_string(), variant_record())])),
+        )]);
+        let (bytes, obj2) = encryption_round_trip(&schema_str, obj.clone()).await;
+        assert!(!contains(&bytes, b"name"), "metadata written in plaintext");
+        assert!(!contains(&bytes, b"alice"), "value written in plaintext");
+        assert_eq!(obj2, obj);
+    }
+
+    #[tokio::test]
     async fn test_payload_encryption() {
         LocalKmsDriver::register();
 
