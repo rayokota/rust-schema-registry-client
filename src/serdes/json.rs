@@ -2882,23 +2882,14 @@ mod tests {
         }
     }
 
-    /// A tag on an object does not reach its properties, so the variant is left as is, like
-    /// its string sibling.
+    /// A variant property takes its tagged object's tag, unlike its string sibling.
     #[tokio::test]
-    async fn test_encryption_variant_in_tagged_object_left_alone() {
-        let obj = variant_message(r#"{"name": "bob", "extra": {"ssn": "123-45-6789"}}"#);
-        let (bytes, obj2) = encryption_round_trip(
-            &variant_schema(
-                r#"{"type": "object", "confluent:tags": ["PII"], "properties": {"name": {"type": "string"}, "extra": {}}}"#,
-            ),
-            "PII",
-            &obj,
+    async fn test_encryption_variant_in_tagged_object_rejected() {
+        assert_variant_encryption_rejected(
+            r#"{"type": "object", "confluent:tags": ["PII"], "properties": {"name": {"type": "string"}, "extra": {}}}"#,
+            r#"{"name": "bob", "extra": {"ssn": "123-45-6789"}}"#,
         )
-        .await
-        .unwrap();
-        assert!(contains(&bytes, b"123-45-6789"));
-        assert!(contains(&bytes, b"bob"));
-        assert_eq!(obj2, obj);
+        .await;
     }
 
     #[tokio::test]

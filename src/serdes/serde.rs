@@ -1460,6 +1460,15 @@ impl RuleContext {
         let mut all_tags = HashSet::new();
         all_tags.extend(tags);
         all_tags.extend(self.get_tags(&full_name));
+        // Any is one value, so when its own tags do not match the rule, a tag on the enclosing
+        // field reaches it.
+        if field_type == FieldType::Any
+            && let Some(rule_tags) = &self.rule.tags
+            && !rule_tags.iter().any(|t| all_tags.contains(t))
+            && let Some(parent) = self.current_field()
+        {
+            all_tags.extend(parent.tags.iter().cloned());
+        }
         let field_context = FieldContext::new(
             containing_message,
             full_name,
