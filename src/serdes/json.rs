@@ -770,13 +770,13 @@ async fn transform(
         if all_of.is_some() || any_of.is_some() || one_of.is_some() {
             let mut current = message.clone();
             if let Some(subschemas) = all_of {
-                // An empty conjunct adds no constraint, so it is skipped when another conjunct
-                // gives a type; otherwise it is walked, and the field is treated as a variant.
+                // An untyped conjunct gives no type, so it is skipped when another conjunct
+                // gives one; otherwise it is walked, and the field is treated as a variant.
                 let typed = subschemas
                     .iter()
                     .any(|s| is_concrete(resolve_references(s, ref_resolver)));
                 for subschema in subschemas {
-                    if typed && is_empty_schema(resolve_references(subschema, ref_resolver)) {
+                    if typed && is_untyped_schema(resolve_references(subschema, ref_resolver)) {
                         continue;
                     }
                     current = transform(ctx, subschema, ref_registry, ref_resolver, path, &current)
@@ -879,7 +879,7 @@ async fn transform(
             return Ok(Value::Object(new_message));
         }
     }
-    // An empty schema lands here too, as Any, so an executor can reject it; a null value has
+    // An untyped schema lands here too, as Any, so an executor can reject it; a null value has
     // nothing to transform.
     let field_type = get_type(schema);
     if field_type == FieldType::Any && message.is_null() {
@@ -1270,41 +1270,14 @@ fn validate_subschema(subschema: &Value, message: &Value, ref_registry: &Registr
     }
 }
 
-/// Keywords that constrain a value. A schema with none of them accepts any value.
-const CONSTRAINT_KEYWORDS: &[&str] = &[
+/// Keywords that give a schema a type, or that the transform walk follows to find one. Value
+/// constraints such as `minLength` or `minItems` are not among them.
+const TYPING_KEYWORDS: &[&str] = &[
     "type",
     "enum",
     "const",
     "properties",
-    "patternProperties",
-    "additionalProperties",
-    "propertyNames",
-    "required",
-    "minProperties",
-    "maxProperties",
-    "dependencies",
-    "dependentRequired",
-    "dependentSchemas",
-    "unevaluatedProperties",
     "items",
-    "prefixItems",
-    "additionalItems",
-    "contains",
-    "minContains",
-    "maxContains",
-    "minItems",
-    "maxItems",
-    "uniqueItems",
-    "unevaluatedItems",
-    "minLength",
-    "maxLength",
-    "pattern",
-    "format",
-    "multipleOf",
-    "minimum",
-    "maximum",
-    "exclusiveMinimum",
-    "exclusiveMaximum",
     "allOf",
     "anyOf",
     "oneOf",
@@ -1313,29 +1286,26 @@ const CONSTRAINT_KEYWORDS: &[&str] = &[
     "then",
     "else",
     "$ref",
-    "$dynamicRef",
-    "$recursiveRef",
 ];
 
-/// Whether `schema` accepts any value: `true`, or `{}` with at most annotations.
-fn is_empty_schema(schema: &Value) -> bool {
+/// Whether `schema` gives no type, so its value is a variant: `true`, or an object with no
+/// typing keyword.
+fn is_untyped_schema(schema: &Value) -> bool {
     match schema {
         Value::Bool(b) => *b,
-        Value::Object(map) => !map
-            .keys()
-            .any(|k| CONSTRAINT_KEYWORDS.contains(&k.as_str())),
+        Value::Object(map) => !map.keys().any(|k| TYPING_KEYWORDS.contains(&k.as_str())),
         _ => false,
     }
 }
 
-/// Whether `schema` gives a type, unlike an empty, not, conditional or false schema, or a
+/// Whether `schema` gives a type, unlike an untyped, not, conditional or false schema, or a
 /// reference left unresolved.
 fn is_concrete(schema: &Value) -> bool {
     let Value::Object(map) = schema else {
         return false;
     };
     map.keys().any(|k| {
-        CONSTRAINT_KEYWORDS.contains(&k.as_str())
+        TYPING_KEYWORDS.contains(&k.as_str())
             && !matches!(k.as_str(), "not" | "if" | "then" | "else" | "$ref")
     })
 }
@@ -1361,7 +1331,7 @@ fn resolve_references<'r>(schema: &'r Value, resolver: &Resolver<'r>) -> &'r Val
 }
 
 fn get_type(schema: &Value) -> FieldType {
-    if is_empty_schema(schema) {
+    if is_untyped_schema(schema) {
         return FieldType::Any;
     }
     let mut schema_type = "null";
@@ -2966,6 +2936,58 @@ mod tests {
         let schema = r##"{"type": "object", "definitions": {"Any": {}}, "properties": {"id": {"type": "string"}, "profile": {"allOf": [{"$ref": "#/definitions/Any"}, {"type": "string"}], "confluent:tags": ["PII"]}}}"##;
         let obj = variant_message(r#""secret""#);
         let (bytes, obj2) = encryption_round_trip(schema, "PII", &obj).await.unwrap();
+        assert!(!contains(&bytes, b"secret"));
+        assert_eq!(obj2, obj);
+    }
+
+    /// A schema with only value constraints gives no type, so it is a variant too.
+    #[tokio::test]
+    async fn test_encryption_typeless_string_constraint_rejected() {
+        assert_variant_encryption_rejected(
+            r#"{"minLength": 3, "confluent:tags": ["PII"]}"#,
+            r#""secret""#,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_encryption_typeless_array_constraint_rejected() {
+        assert_variant_encryption_rejected(
+            r#"{"minItems": 1, "confluent:tags": ["PII"]}"#,
+            r#"["secret"]"#,
+        )
+        .await;
+    }
+
+    /// `properties` gives a type, so the walk descends and encrypts the tagged property.
+    #[tokio::test]
+    async fn test_encryption_typeless_container() {
+        let obj = variant_message(r#"{"name": "secret"}"#);
+        let (bytes, obj2) = encryption_round_trip(
+            &variant_schema(
+                r#"{"properties": {"name": {"type": "string", "confluent:tags": ["PII"]}}}"#,
+            ),
+            "PII",
+            &obj,
+        )
+        .await
+        .unwrap();
+        assert!(!contains(&bytes, b"secret"));
+        assert_eq!(obj2, obj);
+    }
+
+    #[tokio::test]
+    async fn test_encryption_typeless_conjunct() {
+        let obj = variant_message(r#""secret""#);
+        let (bytes, obj2) = encryption_round_trip(
+            &variant_schema(
+                r#"{"allOf": [{"minLength": 3}, {"type": "string"}], "confluent:tags": ["PII"]}"#,
+            ),
+            "PII",
+            &obj,
+        )
+        .await
+        .unwrap();
         assert!(!contains(&bytes, b"secret"));
         assert_eq!(obj2, obj);
     }
