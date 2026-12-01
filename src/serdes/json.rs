@@ -826,14 +826,15 @@ async fn transform(
             if let Some(items) = map.get("items")
                 && let Value::Array(_) = &current
             {
-                current = transform(ctx, items, ref_registry, ref_resolver, path, &current).await?;
+                current =
+                    transform_items(ctx, items, ref_registry, ref_resolver, path, &current).await?;
             }
             return Ok(current);
         }
         if let Some(items) = map.get("items")
             && let Value::Array(_) = message
         {
-            return transform(ctx, items, ref_registry, ref_resolver, path, message).await;
+            return transform_items(ctx, items, ref_registry, ref_resolver, path, message).await;
         }
         if let Some(reference) = map.get("$ref") {
             let Some(reference) = reference.as_str() else {
@@ -911,6 +912,29 @@ async fn transform(
         }
     }
     Ok(message.clone())
+}
+
+/// Applies an `items` schema to each element of `message`. A tuple (`items` as an array of
+/// schemas) is not walked per position: it goes to the field transform whole, as before.
+async fn transform_items(
+    ctx: &mut RuleContext,
+    items: &Value,
+    ref_registry: &Registry,
+    ref_resolver: &Resolver<'_>,
+    path: &str,
+    message: &Value,
+) -> Result<Value, SerdeError> {
+    let Value::Array(elements) = message else {
+        return Ok(message.clone());
+    };
+    if items.is_array() {
+        return transform(ctx, items, ref_registry, ref_resolver, path, message).await;
+    }
+    let mut result = Vec::with_capacity(elements.len());
+    for element in elements {
+        result.push(transform(ctx, items, ref_registry, ref_resolver, path, element).await?);
+    }
+    Ok(Value::Array(result))
 }
 
 async fn transform_field_with_ctx(
@@ -2553,6 +2577,186 @@ mod tests {
 
         let obj2 = deser.deserialize(&ser_ctx, &bytes).await.unwrap();
         assert_eq!(obj2, obj);
+    }
+
+    /// Registers `profile_schema` as a property with an ENCRYPT rule on PII, serializes
+    /// `{"id": "1", "profile": profile}`, and reads it back. Returns the written and read values.
+    async fn items_encryption_round_trip(
+        profile_schema: &str,
+        profile: &str,
+    ) -> Result<(Value, Value, Value), SerdeError> {
+        LocalKmsDriver::register();
+
+        let client_conf = ClientConfig::new(vec!["mock://".to_string()]);
+        let client = MockSchemaRegistryClient::new(client_conf);
+        let rule_conf = HashMap::from([("secret".to_string(), "mysecret".to_string())]);
+        let ser_conf = SerializerConfig::new(
+            false,
+            Some(SchemaSelector::LatestVersion),
+            false,
+            false,
+            rule_conf,
+        );
+        let rule = Rule {
+            name: "test-encrypt".to_string(),
+            doc: None,
+            kind: Some(Kind::Transform),
+            mode: Some(Mode::WriteRead),
+            r#type: "ENCRYPT".to_string(),
+            tags: Some(vec!["PII".to_string()]),
+            params: Some(BTreeMap::from([
+                ("encrypt.kek.name".to_string(), "kek1".to_string()),
+                ("encrypt.kms.type".to_string(), "local-kms".to_string()),
+                ("encrypt.kms.key.id".to_string(), "mykey".to_string()),
+            ])),
+            expr: None,
+            on_success: None,
+            on_failure: Some("ERROR,NONE".to_string()),
+            disabled: None,
+        };
+        let rule_set = RuleSet {
+            migration_rules: None,
+            domain_rules: Some(vec![rule]),
+            encoding_rules: None,
+            enable_at: None,
+        };
+        let schema = Schema {
+            schema_type: Some("JSON".to_string()),
+            references: None,
+            metadata: None,
+            rule_set: Some(Box::new(rule_set)),
+            schema: format!(
+                r#"{{"type": "object", "properties": {{"id": {{"type": "string"}}, "profile": {profile_schema}}}}}"#
+            ),
+        };
+        client
+            .register_schema("test-value", &schema, false)
+            .await
+            .unwrap();
+        let rule_registry = RuleRegistry::new();
+        rule_registry.register_executor(FieldEncryptionExecutor::<MockDekRegistryClient>::new(
+            FakeClock::new(0),
+        ));
+        let ser =
+            JsonSerializer::new(&client, None, Some(rule_registry.clone()), ser_conf).unwrap();
+        let ser_ctx = SerializationContext {
+            topic: "test".to_string(),
+            serde_type: SerdeType::Value,
+            serde_format: SerdeFormat::Json,
+            headers: None,
+        };
+        let obj: Value =
+            serde_json::from_str(&format!(r#"{{"id": "1", "profile": {profile}}}"#)).unwrap();
+        let bytes = ser.serialize(&ser_ctx, obj.clone()).await?;
+        let written: Value = serde_json::from_slice(&bytes[5..]).unwrap();
+        let deser = JsonDeserializer::new(
+            &client,
+            Some(rule_registry.clone()),
+            DeserializerConfig::default(),
+        )
+        .unwrap();
+        let obj2 = deser.deserialize(&ser_ctx, &bytes).await?;
+        Ok((obj, written, obj2))
+    }
+
+    /// Whether `written` is `plaintext` encrypted exactly once: AES-GCM adds a 12-byte nonce and
+    /// a 16-byte tag, and a second encryption would cover the base64 of the first.
+    fn is_encrypted_once(written: &Value, plaintext: &str) -> bool {
+        written
+            .as_str()
+            .and_then(|s| BASE64_STANDARD.decode(s).ok())
+            .is_some_and(|c| c.len() == plaintext.len() + 28)
+    }
+
+    #[tokio::test]
+    async fn test_encryption_array_items() {
+        let (obj, written, obj2) = items_encryption_round_trip(
+            r#"{"type": "array", "items": {"type": "string"}, "confluent:tags": ["PII"]}"#,
+            r#"["secret", "x"]"#,
+        )
+        .await
+        .unwrap();
+        assert!(is_encrypted_once(&written["profile"][0], "secret"));
+        assert!(is_encrypted_once(&written["profile"][1], "x"));
+        assert_eq!(obj2, obj);
+    }
+
+    /// The `items` schema applies to each element; the whole array was once encrypted as "".
+    #[tokio::test]
+    async fn test_encryption_nested_array_items() {
+        let (obj, written, obj2) = items_encryption_round_trip(
+            r#"{"type": "array", "items": {"type": "array", "items": {"type": "string"}}, "confluent:tags": ["PII"]}"#,
+            r#"[["a", "b"]]"#,
+        )
+        .await
+        .unwrap();
+        assert!(is_encrypted_once(&written["profile"][0][0], "a"));
+        assert!(is_encrypted_once(&written["profile"][0][1], "b"));
+        assert_eq!(obj2, obj);
+    }
+
+    /// Each element is matched against the item schema's anyOf and properties, so `a` is found.
+    #[tokio::test]
+    async fn test_encryption_array_items_any_of() {
+        let (obj, written, obj2) = items_encryption_round_trip(
+            r#"{"type": "array", "items": {"type": "object", "properties": {"a": {"type": "string", "confluent:tags": ["PII"]}, "b": {"type": "string"}}, "anyOf": [{"required": ["a"]}, {"required": ["b"]}]}}"#,
+            r#"[{"a": "secret", "b": "x"}]"#,
+        )
+        .await
+        .unwrap();
+        assert!(is_encrypted_once(&written["profile"][0]["a"], "secret"));
+        assert_eq!(written["profile"][0]["b"], "x");
+        assert_eq!(obj2, obj);
+    }
+
+    #[tokio::test]
+    async fn test_encryption_untagged_arrays_unchanged() {
+        let rows = [
+            (r#"{"type": "array"}"#, r#"[1, null, "x"]"#),
+            (
+                r#"{"type": "array", "items": [{"type": "string"}, {}]}"#,
+                r#"["a", null]"#,
+            ),
+            (
+                r#"{"type": "array", "items": [{"type": "array", "items": {"type": "string"}}]}"#,
+                r#"[["a", "b"]]"#,
+            ),
+            (
+                r#"{"type": "array", "items": {"type": "array", "items": {"type": "string"}}}"#,
+                r#"[["a", "b"]]"#,
+            ),
+            (
+                r#"{"type": "array", "items": {"type": ["string", "null"]}}"#,
+                r#"["a", null]"#,
+            ),
+            (
+                r#"{"type": "array"}"#,
+                r#"[{"k": [1, 2]}, [3, [4]], 1.5, true]"#,
+            ),
+            (
+                r#"{"type": "object"}"#,
+                r#"{"a": null, "b": [1, null], "c": {"d": "x"}}"#,
+            ),
+            (r#"{"items": {"type": "string"}}"#, r#"{"ssn": "secret"}"#),
+        ];
+        for (schema, profile) in rows {
+            let (obj, written, obj2) = items_encryption_round_trip(schema, profile).await.unwrap();
+            assert_eq!(written, obj, "{schema}");
+            assert_eq!(obj2, obj, "{schema}");
+        }
+    }
+
+    /// A non-string under a string field fails the write rather than encrypting "".
+    #[tokio::test]
+    async fn test_encryption_non_string_value_rejected() {
+        let err =
+            items_encryption_round_trip(r#"{"type": "string", "confluent:tags": ["PII"]}"#, "42")
+                .await
+                .expect_err("a number must not be encrypted as a string");
+        assert!(
+            err.to_string().contains("unsupported field type STRING"),
+            "unexpected error: {err}"
+        );
     }
 
     #[tokio::test]
