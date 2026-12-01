@@ -881,7 +881,7 @@ async fn transform(
     }
     // An untyped schema lands here too, as Any, so an executor can reject it; a null value has
     // nothing to transform.
-    let field_type = get_type(schema);
+    let field_type = get_value_type(schema, message);
     if field_type == FieldType::Any && message.is_null() {
         return Ok(message.clone());
     }
@@ -928,7 +928,9 @@ async fn transform_field_with_ctx(
         message_value,
         full_name.clone(),
         prop_name.to_string(),
-        get_type(prop_schema),
+        message
+            .get(prop_name)
+            .map_or_else(|| get_type(prop_schema), |v| get_value_type(prop_schema, v)),
         get_inline_tags(prop_schema),
         // JSON has no unscaled-decimal / bare-epoch logical types to reconstruct.
         None,
@@ -1298,6 +1300,24 @@ fn is_untyped_schema(schema: &Value) -> bool {
     }
 }
 
+/// Keywords that constrain only strings. An untyped schema carrying one types a string value
+/// as a string, as Java does.
+const STRING_KEYWORDS: &[&str] = &["minLength", "maxLength", "pattern", "format"];
+
+/// The type of `message` under `schema`: an untyped schema with a string keyword types a string
+/// value as a string, and any other value as Any.
+fn get_value_type(schema: &Value, message: &Value) -> FieldType {
+    let field_type = get_type(schema);
+    if field_type == FieldType::Any
+        && message.is_string()
+        && let Value::Object(map) = schema
+        && STRING_KEYWORDS.iter().any(|k| map.contains_key(*k))
+    {
+        return FieldType::String;
+    }
+    field_type
+}
+
 /// Whether `schema` gives a type, unlike an untyped, not, conditional or false schema, or a
 /// reference left unresolved.
 fn is_concrete(schema: &Value) -> bool {
@@ -1401,6 +1421,7 @@ mod tests {
     use crate::rules::encryption::localkms::local_driver::LocalKmsDriver;
     use crate::serdes::config::SchemaSelector;
     use crate::serdes::serde::{SerdeFormat, SerdeHeaders, header_schema_id_serializer};
+    use base64::prelude::BASE64_STANDARD;
     use std::collections::BTreeMap;
 
     #[tokio::test]
@@ -2940,14 +2961,64 @@ mod tests {
         assert_eq!(obj2, obj);
     }
 
-    /// A schema with only value constraints gives no type, so it is a variant too.
+    /// Whether `bytes` hold `profile` encrypted once: AES-GCM adds a 12-byte nonce and a 16-byte
+    /// tag, and a second encryption would cover the base64 of the first.
+    fn profile_encrypted_once(bytes: &[u8], plaintext: &str) -> bool {
+        let written: Value = serde_json::from_slice(&bytes[5..]).unwrap();
+        let ciphertext = BASE64_STANDARD
+            .decode(written["profile"].as_str().expect("a string ciphertext"))
+            .unwrap();
+        ciphertext.len() == plaintext.len() + 28
+    }
+
+    /// Encrypts a string `profile` under `profile_schema` and reads it back.
+    async fn assert_string_encrypted(profile_schema: &str, plaintext: &str) {
+        let obj = variant_message(&Value::String(plaintext.to_string()).to_string());
+        let (bytes, obj2) = encryption_round_trip(&variant_schema(profile_schema), "PII", &obj)
+            .await
+            .unwrap();
+        assert!(profile_encrypted_once(&bytes, plaintext));
+        assert_eq!(obj2, obj);
+    }
+
+    /// A string keyword on an untyped schema types a string value as a string; any other value
+    /// is still a variant.
     #[tokio::test]
-    async fn test_encryption_typeless_string_constraint_rejected() {
-        assert_variant_encryption_rejected(
-            r#"{"minLength": 3, "confluent:tags": ["PII"]}"#,
-            r#""secret""#,
+    async fn test_encryption_typeless_string_constraint() {
+        let schema = r#"{"minLength": 3, "confluent:tags": ["PII"]}"#;
+        assert_string_encrypted(schema, "secret").await;
+        for profile in [r#"{"ssn": "secret"}"#, "42", r#"["secret"]"#] {
+            assert_variant_encryption_rejected(schema, profile).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_encryption_typeless_format() {
+        let schema = r#"{"format": "email", "confluent:tags": ["PII"]}"#;
+        assert_string_encrypted(schema, "secret@x.io").await;
+        assert_variant_encryption_rejected(schema, "42").await;
+    }
+
+    // The serializer validates the written ciphertext, so these constraints must accept base64.
+    #[tokio::test]
+    async fn test_encryption_typeless_pattern() {
+        assert_string_encrypted(
+            r#"{"pattern": "^[A-Za-z0-9+/=]+$", "confluent:tags": ["PII"]}"#,
+            "secret",
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn test_encryption_typeless_max_length() {
+        assert_string_encrypted(r#"{"maxLength": 100, "confluent:tags": ["PII"]}"#, "secret").await;
+    }
+
+    #[tokio::test]
+    async fn test_encryption_typeless_mixed_constraints() {
+        let schema = r#"{"minLength": 3, "minimum": 1, "confluent:tags": ["PII"]}"#;
+        assert_string_encrypted(schema, "secret").await;
+        assert_variant_encryption_rejected(schema, "42").await;
     }
 
     #[tokio::test]
@@ -2955,6 +3026,16 @@ mod tests {
         assert_variant_encryption_rejected(
             r#"{"minItems": 1, "confluent:tags": ["PII"]}"#,
             r#"["secret"]"#,
+        )
+        .await;
+    }
+
+    /// No string keyword, so a string value is still a variant.
+    #[tokio::test]
+    async fn test_encryption_typeless_array_constraint_string_rejected() {
+        assert_variant_encryption_rejected(
+            r#"{"minItems": 1, "confluent:tags": ["PII"]}"#,
+            r#""secret""#,
         )
         .await;
     }
@@ -2988,7 +3069,81 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(!contains(&bytes, b"secret"));
+        assert!(profile_encrypted_once(&bytes, "secret"));
+        assert_eq!(obj2, obj);
+    }
+
+    /// Registers `schema_str` with a CEL_FIELD rule on PII, serializes `obj` and reads it back.
+    async fn cel_field_round_trip(schema_str: &str, expr: &str, obj: &Value) -> Value {
+        let client_conf = ClientConfig::new(vec!["mock://".to_string()]);
+        let client = MockSchemaRegistryClient::new(client_conf);
+        let ser_conf = SerializerConfig::new(
+            false,
+            Some(SchemaSelector::LatestVersion),
+            false,
+            true,
+            HashMap::new(),
+        );
+        let rule = Rule {
+            name: "test-cel".to_string(),
+            doc: None,
+            kind: Some(Kind::Transform),
+            mode: Some(Mode::Write),
+            r#type: "CEL_FIELD".to_string(),
+            tags: Some(vec!["PII".to_string()]),
+            params: None,
+            expr: Some(expr.to_string()),
+            on_success: None,
+            on_failure: None,
+            disabled: None,
+        };
+        let rule_set = RuleSet {
+            migration_rules: None,
+            domain_rules: Some(vec![rule]),
+            encoding_rules: None,
+            enable_at: None,
+        };
+        let schema = Schema {
+            schema_type: Some("JSON".to_string()),
+            references: None,
+            metadata: None,
+            rule_set: Some(Box::new(rule_set)),
+            schema: schema_str.to_string(),
+        };
+        client
+            .register_schema("test-value", &schema, false)
+            .await
+            .unwrap();
+        let rule_registry = RuleRegistry::new();
+        rule_registry.register_executor(CelFieldExecutor::new());
+        let ser =
+            JsonSerializer::new(&client, None, Some(rule_registry.clone()), ser_conf).unwrap();
+        let ser_ctx = SerializationContext {
+            topic: "test".to_string(),
+            serde_type: SerdeType::Value,
+            serde_format: SerdeFormat::Json,
+            headers: None,
+        };
+        let bytes = ser.serialize(&ser_ctx, obj.clone()).await.unwrap();
+        let deser = JsonDeserializer::new(
+            &client,
+            Some(rule_registry.clone()),
+            DeserializerConfig::default(),
+        )
+        .unwrap();
+        deser.deserialize(&ser_ctx, &bytes).await.unwrap()
+    }
+
+    /// CEL_FIELD sees a string under a string keyword, and skips any other value as a variant.
+    #[tokio::test]
+    async fn test_cel_field_typeless_string_constraint() {
+        let schema = variant_schema(r#"{"minLength": 3, "confluent:tags": ["PII"]}"#);
+        let obj = variant_message(r#""secret""#);
+        let obj2 = cel_field_round_trip(&schema, "value + '-x'", &obj).await;
+        assert_eq!(obj2, variant_message(r#""secret-x""#));
+
+        let obj = variant_message(r#"{"ssn": "secret"}"#);
+        let obj2 = cel_field_round_trip(&schema, "value + '-x'", &obj).await;
         assert_eq!(obj2, obj);
     }
 
