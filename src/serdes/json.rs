@@ -783,8 +783,9 @@ async fn transform(
                         .await?;
                 }
             } else if let Some(subschemas) = one_of {
-                for subschema in subschemas {
-                    if validate_subschema(subschema, &current, ref_registry) {
+                let skipped = skipped_branches(subschemas, &current, ref_registry, ref_resolver);
+                for (subschema, skipped) in subschemas.iter().zip(skipped) {
+                    if !skipped && validate_subschema(subschema, &current, ref_registry) {
                         current =
                             transform(ctx, subschema, ref_registry, ref_resolver, path, &current)
                                 .await?;
@@ -792,8 +793,9 @@ async fn transform(
                     }
                 }
             } else if let Some(subschemas) = any_of {
-                for subschema in subschemas {
-                    if validate_subschema(subschema, &current, ref_registry) {
+                let skipped = skipped_branches(subschemas, &current, ref_registry, ref_resolver);
+                for (subschema, skipped) in subschemas.iter().zip(skipped) {
+                    if !skipped && validate_subschema(subschema, &current, ref_registry) {
                         current =
                             transform(ctx, subschema, ref_registry, ref_resolver, path, &current)
                                 .await?;
@@ -1392,6 +1394,14 @@ fn is_concrete(schema: &Value) -> bool {
 /// Follows `$ref`s to the schema they name. One that does not resolve, or that leads back
 /// to itself, is returned as it is.
 fn resolve_references<'r>(schema: &'r Value, resolver: &Resolver<'r>) -> &'r Value {
+    resolve_references_scoped(schema, resolver).0
+}
+
+/// Like `resolve_references`, also returning the resolver scoped to the schema reached.
+fn resolve_references_scoped<'r>(
+    schema: &'r Value,
+    resolver: &Resolver<'r>,
+) -> (&'r Value, Resolver<'r>) {
     let mut schema = schema;
     let mut resolver = resolver.clone();
     let mut seen = HashSet::new();
@@ -1406,7 +1416,72 @@ fn resolve_references<'r>(schema: &'r Value, resolver: &Resolver<'r>) -> &'r Val
         schema = contents;
         resolver = next;
     }
-    schema
+    (schema, resolver)
+}
+
+/// Whether an anyOf/oneOf branch gives a type to transform the value as: not an untyped schema,
+/// an array without a single items schema (or a tuple), or an object without declared properties.
+fn is_concrete_branch(schema: &Value) -> bool {
+    if !is_concrete(schema) {
+        return false;
+    }
+    match get_type(schema) {
+        FieldType::Array => matches!(schema.get("items"), Some(Value::Object(_) | Value::Bool(_))),
+        FieldType::Map => false,
+        _ => true,
+    }
+}
+
+/// Whether an explicit `{}`/`true` can be reached from `schema` through `$ref`s and combinators.
+fn reaches_explicit_empty<'r>(
+    schema: &'r Value,
+    resolver: &Resolver<'r>,
+    seen: &mut HashSet<*const Value>,
+) -> bool {
+    let (schema, resolver) = resolve_references_scoped(schema, resolver);
+    if is_explicit_empty(schema) {
+        return true;
+    }
+    if !seen.insert(schema as *const Value) {
+        return false;
+    }
+    ["allOf", "anyOf", "oneOf"]
+        .iter()
+        .any(|k| match schema.get(*k) {
+            Some(Value::Array(subschemas)) => subschemas
+                .iter()
+                .any(|s| reaches_explicit_empty(s, &resolver, seen)),
+            _ => false,
+        })
+}
+
+/// Which anyOf/oneOf branches the transform walk skips: a valid branch that is not concrete
+/// when another valid branch is, unless an explicit `{}`/`true` can be reached from it.
+fn skipped_branches(
+    subschemas: &[Value],
+    message: &Value,
+    ref_registry: &Registry,
+    ref_resolver: &Resolver<'_>,
+) -> Vec<bool> {
+    let valid: Vec<bool> = subschemas
+        .iter()
+        .map(|s| validate_subschema(s, message, ref_registry))
+        .collect();
+    let concrete: Vec<bool> = subschemas
+        .iter()
+        .map(|s| is_concrete_branch(resolve_references(s, ref_resolver)))
+        .collect();
+    let typed = valid.iter().zip(&concrete).any(|(v, c)| *v && *c);
+    subschemas
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            typed
+                && valid[i]
+                && !concrete[i]
+                && !reaches_explicit_empty(s, ref_resolver, &mut HashSet::new())
+        })
+        .collect()
 }
 
 fn get_type(schema: &Value) -> FieldType {
@@ -3312,6 +3387,38 @@ mod tests {
         .unwrap();
         assert!(!contains(&bytes, b"secret"));
         assert_eq!(obj2, obj);
+    }
+
+    /// A valid anyOf branch that gives no type is skipped beside one that does, so the string is
+    /// encrypted once, even where the ciphertext no longer satisfies the skipped branch.
+    #[tokio::test]
+    async fn test_encryption_any_of_typeless_branch_skipped() {
+        for profile_schema in [
+            r#"{"anyOf": [{"maxLength": 10}, {"type": "string"}], "confluent:tags": ["PII"]}"#,
+            r#"{"anyOf": [{"type": "string"}, {"minLength": 3}], "confluent:tags": ["PII"]}"#,
+        ] {
+            assert_string_encrypted(profile_schema, "secret").await;
+        }
+    }
+
+    /// A branch reaching an explicit `{}` is never skipped.
+    #[tokio::test]
+    async fn test_encryption_any_of_empty_branch_rejected() {
+        assert_variant_encryption_rejected(
+            r#"{"anyOf": [{"type": "string"}, {}], "confluent:tags": ["PII"]}"#,
+            r#""secret""#,
+        )
+        .await;
+        assert_variant_encryption_rejected(
+            r#"{"anyOf": [{"type": "object", "properties": {"label": {"type": "string"}}}, {"anyOf": [{}, {"not": {"type": "null"}}]}], "confluent:tags": ["PII"]}"#,
+            r#"{"label": "public", "ssn": "123-45-6789"}"#,
+        )
+        .await;
+        assert_variant_encryption_rejected(
+            r#"{"allOf": [{"type": "string"}, {"allOf": [{}]}], "confluent:tags": ["PII"]}"#,
+            r#""secret""#,
+        )
+        .await;
     }
 
     #[tokio::test]
