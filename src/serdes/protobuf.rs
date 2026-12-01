@@ -1156,7 +1156,8 @@ async fn transform_field_value(
                 }
                 rebuild_value_type(ctx, &nested, value, new_value)
             }
-            Some(nested) if is_whole_variant(ctx, &nested) => transform_variant(ctx, value).await,
+            // A condition's verdict is returned as is, so a false one fails the write.
+            Some(nested) if is_whole_variant(ctx, &nested) => hand_over_variant(ctx, value).await,
             Some(nested) => transform(ctx, &nested, value).await,
             None => Ok(value.clone()),
         },
@@ -1171,11 +1172,17 @@ fn is_whole_variant(ctx: &RuleContext, desc: &MessageDescriptor) -> bool {
 }
 
 /// Hands a variant to the field transform as one value, typed Record (a map field is typed Map).
-async fn transform_variant(ctx: &mut RuleContext, value: &Value) -> Result<Value, SerdeError> {
+async fn hand_over_variant(ctx: &mut RuleContext, value: &Value) -> Result<Value, SerdeError> {
     if let Some(field_ctx) = ctx.current_field() {
         field_ctx.set_field_type(FieldType::Record);
     }
-    let new_value = transform_leaf(ctx, value).await?;
+    transform_leaf(ctx, value).await
+}
+
+/// Hands a variant element of a repeated or map field over; a condition's verdict is not
+/// written into the list or map.
+async fn transform_variant(ctx: &mut RuleContext, value: &Value) -> Result<Value, SerdeError> {
+    let new_value = hand_over_variant(ctx, value).await?;
     if ctx.rule.kind == Some(Kind::Condition) {
         // A verdict on the value, not a replacement for it.
         return Ok(value.clone());
@@ -1713,8 +1720,11 @@ mod tests {
     use crate::serdes::protobuf::tests::test::TestMessage;
     use crate::serdes::protobuf::tests::test::author::PiiOneof;
     use crate::serdes::protobuf::tests::test::{ValidationAddress, ValidationOrder};
-    use crate::serdes::serde::{SerdeFormat, SerdeHeaders, header_schema_id_serializer};
+    use crate::serdes::serde::{
+        FieldRuleExecutor, RuleBase, SerdeFormat, SerdeHeaders, header_schema_id_serializer,
+    };
     use crate::serdes::validation_rule::ValidationRuleResult;
+    use async_trait::async_trait;
     use std::collections::BTreeMap;
 
     pub(crate) mod test {
@@ -2200,6 +2210,99 @@ mod tests {
         assert_eq!(
             obj2.by_key,
             HashMap::from([("k".to_string(), expected_variant())])
+        );
+    }
+
+    /// A field condition that always fails.
+    struct FalseFieldExecutor;
+
+    impl RuleBase for FalseFieldExecutor {
+        fn get_type(&self) -> &'static str {
+            "FALSE_FIELD"
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[async_trait]
+    impl FieldRuleExecutor for FalseFieldExecutor {
+        async fn transform_field(
+            &self,
+            _ctx: &mut RuleContext,
+            _field_value: &SerdeValue,
+        ) -> Result<SerdeValue, SerdeError> {
+            Ok(SerdeValue::Protobuf(prost_reflect::Value::Bool(false)))
+        }
+    }
+
+    /// A false verdict on a tagged variant fails the write, as it does for a string field.
+    #[tokio::test]
+    async fn test_condition_on_variant_fails() {
+        let client_conf = ClientConfig::new(vec!["mock://".to_string()]);
+        let client = MockSchemaRegistryClient::new(client_conf);
+        let ser_conf = SerializerConfig::new(
+            false,
+            Some(SchemaSelector::LatestVersion),
+            false,
+            false,
+            HashMap::new(),
+        );
+        let mut obj = parity_pool_msg("parity.ParityPlain");
+        obj.set_field_by_name("data", parity_variant());
+        let rule = Rule {
+            name: "test-condition".to_string(),
+            doc: None,
+            kind: Some(Kind::Condition),
+            mode: Some(Mode::Write),
+            r#type: "FALSE_FIELD".to_string(),
+            tags: Some(vec!["DATA".to_string()]),
+            params: None,
+            expr: None,
+            on_success: None,
+            on_failure: None,
+            disabled: None,
+        };
+        let rule_set = RuleSet {
+            migration_rules: None,
+            domain_rules: Some(vec![rule]),
+            encoding_rules: None,
+            enable_at: None,
+        };
+        let schema = Schema {
+            schema_type: Some("PROTOBUF".to_string()),
+            references: None,
+            metadata: None,
+            rule_set: Some(Box::new(rule_set)),
+            schema: schema_to_str(&obj.descriptor().parent_file()).unwrap(),
+        };
+        client
+            .register_schema("test-value", &schema, false)
+            .await
+            .unwrap();
+        let rule_registry = RuleRegistry::new();
+        rule_registry.register_executor(FalseFieldExecutor);
+        let ser = ProtobufSerializer::with_reference_subject_name_strategy(
+            &client,
+            default_reference_subject_name_strategy,
+            Some(rule_registry),
+            ser_conf,
+        )
+        .unwrap();
+        let ser_ctx = SerializationContext {
+            topic: "test".to_string(),
+            serde_type: SerdeType::Value,
+            serde_format: SerdeFormat::Protobuf,
+            headers: None,
+        };
+        let err = ser
+            .serialize(&ser_ctx, &obj)
+            .await
+            .expect_err("a false condition must fail the write");
+        assert!(
+            err.to_string().contains("rule condition failed"),
+            "unexpected error: {err}"
         );
     }
 
