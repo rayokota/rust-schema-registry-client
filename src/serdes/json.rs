@@ -924,13 +924,19 @@ async fn transform_field_with_ctx(
 ) -> Result<Option<Value>, SerdeError> {
     let full_name = path.to_string() + "." + prop_name;
     let message_value = SerdeValue::Json(Value::Object(message.clone()));
+    // A `$ref` to an explicit `{}` is entered as Any, like a `{}` written in place.
+    let field_type = if is_explicit_empty(resolve_references(prop_schema, ref_resolver)) {
+        FieldType::Any
+    } else {
+        message
+            .get(prop_name)
+            .map_or_else(|| get_type(prop_schema), |v| get_value_type(prop_schema, v))
+    };
     ctx.enter_field(
         message_value,
         full_name.clone(),
         prop_name.to_string(),
-        message
-            .get(prop_name)
-            .map_or_else(|| get_type(prop_schema), |v| get_value_type(prop_schema, v)),
+        field_type,
         get_inline_tags(prop_schema),
         // JSON has no unscaled-decimal / bare-epoch logical types to reconstruct.
         None,
@@ -1296,6 +1302,35 @@ fn is_untyped_schema(schema: &Value) -> bool {
     match schema {
         Value::Bool(b) => *b,
         Value::Object(map) => !map.keys().any(|k| TYPING_KEYWORDS.contains(&k.as_str())),
+        _ => false,
+    }
+}
+
+/// Keywords that only annotate a schema.
+const ANNOTATION_KEYWORDS: &[&str] = &[
+    "$schema",
+    "$id",
+    "$anchor",
+    "$comment",
+    "$defs",
+    "definitions",
+    "title",
+    "description",
+    "default",
+    "examples",
+    "readOnly",
+    "writeOnly",
+    "deprecated",
+    "confluent:tags",
+];
+
+/// Whether `schema` is an explicit empty schema: `true`, or `{}` with at most annotations.
+fn is_explicit_empty(schema: &Value) -> bool {
+    match schema {
+        Value::Bool(b) => *b,
+        Value::Object(map) => map
+            .keys()
+            .all(|k| ANNOTATION_KEYWORDS.contains(&k.as_str())),
         _ => false,
     }
 }
@@ -2881,6 +2916,24 @@ mod tests {
             r#"{"name": "bob", "extra": {"ssn": "123-45-6789"}}"#,
         )
         .await;
+    }
+
+    /// A `$ref` to `{}` is a variant too, so it takes its tagged object's tag; a null passes.
+    #[tokio::test]
+    async fn test_encryption_variant_by_reference_in_tagged_object_rejected() {
+        let schema = r##"{"type": "object", "definitions": {"Any": {}}, "properties": {"id": {"type": "string"}, "profile": {"type": "object", "confluent:tags": ["PII"], "properties": {"name": {"type": "string"}, "extra": {"$ref": "#/definitions/Any"}}}}}"##;
+        let obj = variant_message(r#"{"name": "bob", "extra": {"ssn": "123-45-6789"}}"#);
+        let err = encryption_round_trip(schema, "PII", &obj)
+            .await
+            .expect_err("a tagged variant must not be written");
+        assert!(
+            err.to_string().contains("unsupported field type ANY"),
+            "unexpected error: {err}"
+        );
+
+        let obj = variant_message(r#"{"name": "bob", "extra": null}"#);
+        let (_, obj2) = encryption_round_trip(schema, "PII", &obj).await.unwrap();
+        assert_eq!(obj2, obj);
     }
 
     #[tokio::test]
