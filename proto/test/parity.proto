@@ -85,3 +85,9 @@ message ValueTypeNested {
     rules: [{name: "fldInner", expr: "decimals.gt(this, decimal('1.00'))"}]
   }];
 }
+
+// Variants in a repeated field and as map values, for field encryption.
+message VariantContainers {
+  repeated .confluent.type.Variant items = 1 [(.confluent.field_meta) = { tags: ["DATA"] }];
+  map<string, .confluent.type.Variant> by_key = 2 [(.confluent.field_meta) = { tags: ["DATA"] }];
+}

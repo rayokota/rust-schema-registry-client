@@ -9,8 +9,8 @@ use crate::serdes::serde::{
     BaseDeserializer, BaseSerializer, FALLBACK_TYPE_CONFIG, FieldTransformer, FieldType,
     KAFKA_CLUSTER_ID_CONFIG, RuleContext, SchemaId, Serde, SerdeError, SerdeFormat, SerdeSchema,
     SerdeType, SerdeValue, SerializationContext, SubjectCacheKey, SubjectNameStrategyType,
-    get_executor, get_executors, load_associated_subject, parse_subject_name_strategy_type,
-    topic_name_strategy,
+    VARIANT_TYPE_NAME, get_executor, get_executors, load_associated_subject,
+    parse_subject_name_strategy_type, topic_name_strategy,
 };
 use crate::serdes::validation_rule::{
     ValidationRule, ValidationRuleError, ValidationRuleExecutor, ValidationRulesExecution,
@@ -1100,6 +1100,9 @@ async fn transform_field_value(
                             rebuild_value_type(ctx, nested, item, new_value)?
                         }
                     }
+                    (Some(nested), Value::Message(_)) if is_whole_variant(ctx, nested) => {
+                        transform_variant(ctx, item).await?
+                    }
                     (Some(nested), Value::Message(_)) => transform(ctx, nested, item).await?,
                     _ => transform_leaf(ctx, item).await?,
                 };
@@ -1122,17 +1125,20 @@ async fn transform_field_value(
                 // Same leaf reasoning as the list arm: a map of decimals or timestamps holds
                 // single values, so descending into value/scale would leave the rule's result
                 // unwritten and the field unchanged with no error.
-                let entry =
-                    if is_cel_leaf_message(&value_kind) && matches!(entry, Value::Message(_)) {
-                        let new_value = transform_leaf(ctx, entry).await?;
-                        if ctx.rule.kind == Some(Kind::Condition) {
-                            entry.clone()
-                        } else {
-                            rebuild_value_type(ctx, &value_kind, entry, new_value)?
-                        }
+                let entry = if is_cel_leaf_message(&value_kind)
+                    && matches!(entry, Value::Message(_))
+                {
+                    let new_value = transform_leaf(ctx, entry).await?;
+                    if ctx.rule.kind == Some(Kind::Condition) {
+                        entry.clone()
                     } else {
-                        transform(ctx, &value_kind, entry).await?
-                    };
+                        rebuild_value_type(ctx, &value_kind, entry, new_value)?
+                    }
+                } else if is_whole_variant(ctx, &value_kind) && matches!(entry, Value::Message(_)) {
+                    transform_variant(ctx, entry).await?
+                } else {
+                    transform(ctx, &value_kind, entry).await?
+                };
                 result.insert(key.clone(), entry);
             }
             Ok(Value::Map(result))
@@ -1150,11 +1156,38 @@ async fn transform_field_value(
                 }
                 rebuild_value_type(ctx, &nested, value, new_value)
             }
+            // A condition's verdict is returned as is, so a false one fails the write.
+            Some(nested) if is_whole_variant(ctx, &nested) => hand_over_variant(ctx, value).await,
             Some(nested) => transform(ctx, &nested, value).await,
             None => Ok(value.clone()),
         },
         value => transform_leaf(ctx, value).await,
     }
+}
+
+/// Whether a variant (singular, repeated element or map value) is one value to the rule rather
+/// than a message to descend into: it is when the rule names its field's tag.
+fn is_whole_variant(ctx: &RuleContext, desc: &MessageDescriptor) -> bool {
+    desc.full_name() == VARIANT_TYPE_NAME && ctx.rule_tags_match_current_field()
+}
+
+/// Hands a variant to the field transform as one value, typed Record (a map field is typed Map).
+async fn hand_over_variant(ctx: &mut RuleContext, value: &Value) -> Result<Value, SerdeError> {
+    if let Some(field_ctx) = ctx.current_field() {
+        field_ctx.set_field_type(FieldType::Record);
+    }
+    transform_leaf(ctx, value).await
+}
+
+/// Hands a variant element of a repeated or map field over; a condition's verdict is not
+/// written into the list or map.
+async fn transform_variant(ctx: &mut RuleContext, value: &Value) -> Result<Value, SerdeError> {
+    let new_value = hand_over_variant(ctx, value).await?;
+    if ctx.rule.kind == Some(Kind::Condition) {
+        // A verdict on the value, not a replacement for it.
+        return Ok(value.clone());
+    }
+    Ok(new_value)
 }
 
 /// Hands a leaf value to the field transform, when the rule's tags overlap the field's.
@@ -1687,8 +1720,11 @@ mod tests {
     use crate::serdes::protobuf::tests::test::TestMessage;
     use crate::serdes::protobuf::tests::test::author::PiiOneof;
     use crate::serdes::protobuf::tests::test::{ValidationAddress, ValidationOrder};
-    use crate::serdes::serde::{SerdeFormat, SerdeHeaders, header_schema_id_serializer};
+    use crate::serdes::serde::{
+        FieldRuleExecutor, RuleBase, SerdeFormat, SerdeHeaders, header_schema_id_serializer,
+    };
     use crate::serdes::validation_rule::ValidationRuleResult;
+    use async_trait::async_trait;
     use std::collections::BTreeMap;
 
     pub(crate) mod test {
@@ -2033,6 +2069,241 @@ mod tests {
         };
         let obj2: Author = deser.deserialize(&ser_ctx, &bytes).await.unwrap();
         assert_eq!(obj2, obj);
+    }
+
+    /// parity.ParityPlain read back with only its variant field.
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct VariantHolder {
+        #[prost(message, optional, tag = "3")]
+        data: Option<confluent::r#type::Variant>,
+    }
+
+    /// parity.VariantContainers read back.
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct VariantContainersHolder {
+        #[prost(message, repeated, tag = "1")]
+        items: Vec<confluent::r#type::Variant>,
+        #[prost(map = "string, message", tag = "2")]
+        by_key: HashMap<String, confluent::r#type::Variant>,
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// The variant `parity_variant` holds: its metadata holds "name" and its value "alice".
+    fn expected_variant() -> confluent::r#type::Variant {
+        let v = crate::serdes::variant::Variant::parse_json(r#"{"name":"alice"}"#).unwrap();
+        confluent::r#type::Variant {
+            metadata: v.metadata_bytes().to_vec(),
+            value: v.value_bytes().to_vec(),
+        }
+    }
+
+    /// Registers `obj`'s schema with an ENCRYPT rule on DATA, serializes `obj`, checks no
+    /// variant plaintext is written, and reads it back.
+    async fn variant_encryption_round_trip<M: prost::Message + Default>(obj: DynamicMessage) -> M {
+        LocalKmsDriver::register();
+
+        let client_conf = ClientConfig::new(vec!["mock://".to_string()]);
+        let client = MockSchemaRegistryClient::new(client_conf);
+        let rule_conf = HashMap::from([("secret".to_string(), "mysecret".to_string())]);
+        let ser_conf = SerializerConfig::new(
+            false,
+            Some(SchemaSelector::LatestVersion),
+            false,
+            false,
+            rule_conf.clone(),
+        );
+        let deser_conf = DeserializerConfig::new(None, false, rule_conf);
+        let rule = Rule {
+            name: "test-encrypt".to_string(),
+            doc: None,
+            kind: Some(Kind::Transform),
+            mode: Some(Mode::WriteRead),
+            r#type: "ENCRYPT".to_string(),
+            tags: Some(vec!["DATA".to_string()]),
+            params: Some(BTreeMap::from([
+                ("encrypt.kek.name".to_string(), "kek1".to_string()),
+                ("encrypt.kms.type".to_string(), "local-kms".to_string()),
+                ("encrypt.kms.key.id".to_string(), "mykey".to_string()),
+            ])),
+            expr: None,
+            on_success: None,
+            on_failure: Some("ERROR,NONE".to_string()),
+            disabled: None,
+        };
+        let rule_set = RuleSet {
+            migration_rules: None,
+            domain_rules: Some(vec![rule]),
+            encoding_rules: None,
+            enable_at: None,
+        };
+        let schema = Schema {
+            schema_type: Some("PROTOBUF".to_string()),
+            references: None,
+            metadata: None,
+            rule_set: Some(Box::new(rule_set)),
+            schema: schema_to_str(&obj.descriptor().parent_file()).unwrap(),
+        };
+        client
+            .register_schema("test-value", &schema, false)
+            .await
+            .unwrap();
+        let rule_registry = RuleRegistry::new();
+        rule_registry.register_executor(FieldEncryptionExecutor::<MockDekRegistryClient>::new(
+            FakeClock::new(0),
+        ));
+        let ser = ProtobufSerializer::with_reference_subject_name_strategy(
+            &client,
+            default_reference_subject_name_strategy,
+            Some(rule_registry.clone()),
+            ser_conf,
+        )
+        .unwrap();
+        let ser_ctx = SerializationContext {
+            topic: "test".to_string(),
+            serde_type: SerdeType::Value,
+            serde_format: SerdeFormat::Protobuf,
+            headers: None,
+        };
+        let bytes = ser.serialize(&ser_ctx, &obj).await.unwrap();
+        assert!(!contains(&bytes, b"name"), "metadata written in plaintext");
+        assert!(!contains(&bytes, b"alice"), "value written in plaintext");
+
+        let deser =
+            ProtobufDeserializer::new(&client, Some(rule_registry.clone()), deser_conf).unwrap();
+        deser.deserialize(&ser_ctx, &bytes).await.unwrap()
+    }
+
+    /// A tagged variant's metadata and value are each encrypted as bytes.
+    #[tokio::test]
+    async fn test_encryption_variant() {
+        let mut obj = parity_pool_msg("parity.ParityPlain");
+        obj.set_field_by_name("data", parity_variant());
+        let obj2: VariantHolder = variant_encryption_round_trip(obj).await;
+        assert_eq!(obj2.data, Some(expected_variant()));
+    }
+
+    #[tokio::test]
+    async fn test_encryption_repeated_variant() {
+        let mut obj = parity_pool_msg("parity.VariantContainers");
+        obj.set_field_by_name(
+            "items",
+            prost_reflect::Value::List(vec![parity_variant(), parity_variant()]),
+        );
+        let obj2: VariantContainersHolder = variant_encryption_round_trip(obj).await;
+        assert_eq!(obj2.items, vec![expected_variant(), expected_variant()]);
+    }
+
+    #[tokio::test]
+    async fn test_encryption_map_variant() {
+        let mut obj = parity_pool_msg("parity.VariantContainers");
+        obj.set_field_by_name(
+            "by_key",
+            prost_reflect::Value::Map(HashMap::from([(
+                prost_reflect::MapKey::String("k".to_string()),
+                parity_variant(),
+            )])),
+        );
+        let obj2: VariantContainersHolder = variant_encryption_round_trip(obj).await;
+        assert_eq!(
+            obj2.by_key,
+            HashMap::from([("k".to_string(), expected_variant())])
+        );
+    }
+
+    /// A field condition that always fails.
+    struct FalseFieldExecutor;
+
+    impl RuleBase for FalseFieldExecutor {
+        fn get_type(&self) -> &'static str {
+            "FALSE_FIELD"
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[async_trait]
+    impl FieldRuleExecutor for FalseFieldExecutor {
+        async fn transform_field(
+            &self,
+            _ctx: &mut RuleContext,
+            _field_value: &SerdeValue,
+        ) -> Result<SerdeValue, SerdeError> {
+            Ok(SerdeValue::Protobuf(prost_reflect::Value::Bool(false)))
+        }
+    }
+
+    /// A false verdict on a tagged variant fails the write, as it does for a string field.
+    #[tokio::test]
+    async fn test_condition_on_variant_fails() {
+        let client_conf = ClientConfig::new(vec!["mock://".to_string()]);
+        let client = MockSchemaRegistryClient::new(client_conf);
+        let ser_conf = SerializerConfig::new(
+            false,
+            Some(SchemaSelector::LatestVersion),
+            false,
+            false,
+            HashMap::new(),
+        );
+        let mut obj = parity_pool_msg("parity.ParityPlain");
+        obj.set_field_by_name("data", parity_variant());
+        let rule = Rule {
+            name: "test-condition".to_string(),
+            doc: None,
+            kind: Some(Kind::Condition),
+            mode: Some(Mode::Write),
+            r#type: "FALSE_FIELD".to_string(),
+            tags: Some(vec!["DATA".to_string()]),
+            params: None,
+            expr: None,
+            on_success: None,
+            on_failure: None,
+            disabled: None,
+        };
+        let rule_set = RuleSet {
+            migration_rules: None,
+            domain_rules: Some(vec![rule]),
+            encoding_rules: None,
+            enable_at: None,
+        };
+        let schema = Schema {
+            schema_type: Some("PROTOBUF".to_string()),
+            references: None,
+            metadata: None,
+            rule_set: Some(Box::new(rule_set)),
+            schema: schema_to_str(&obj.descriptor().parent_file()).unwrap(),
+        };
+        client
+            .register_schema("test-value", &schema, false)
+            .await
+            .unwrap();
+        let rule_registry = RuleRegistry::new();
+        rule_registry.register_executor(FalseFieldExecutor);
+        let ser = ProtobufSerializer::with_reference_subject_name_strategy(
+            &client,
+            default_reference_subject_name_strategy,
+            Some(rule_registry),
+            ser_conf,
+        )
+        .unwrap();
+        let ser_ctx = SerializationContext {
+            topic: "test".to_string(),
+            serde_type: SerdeType::Value,
+            serde_format: SerdeFormat::Protobuf,
+            headers: None,
+        };
+        let err = ser
+            .serialize(&ser_ctx, &obj)
+            .await
+            .expect_err("a false condition must fail the write");
+        assert!(
+            err.to_string().contains("rule condition failed"),
+            "unexpected error: {err}"
+        );
     }
 
     #[tokio::test]

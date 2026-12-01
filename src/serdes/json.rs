@@ -770,13 +770,22 @@ async fn transform(
         if all_of.is_some() || any_of.is_some() || one_of.is_some() {
             let mut current = message.clone();
             if let Some(subschemas) = all_of {
+                // An untyped conjunct gives no type, so it is skipped when another conjunct
+                // gives one; otherwise it is walked, and the field is treated as a variant.
+                let typed = subschemas
+                    .iter()
+                    .any(|s| is_concrete(resolve_references(s, ref_resolver)));
                 for subschema in subschemas {
+                    if typed && is_untyped_schema(resolve_references(subschema, ref_resolver)) {
+                        continue;
+                    }
                     current = transform(ctx, subschema, ref_registry, ref_resolver, path, &current)
                         .await?;
                 }
             } else if let Some(subschemas) = one_of {
-                for subschema in subschemas {
-                    if validate_subschema(subschema, &current, ref_registry) {
+                let skipped = skipped_branches(subschemas, &current, ref_registry, ref_resolver);
+                for (subschema, skipped) in subschemas.iter().zip(skipped) {
+                    if !skipped && validate_subschema(subschema, &current, ref_registry) {
                         current =
                             transform(ctx, subschema, ref_registry, ref_resolver, path, &current)
                                 .await?;
@@ -784,8 +793,9 @@ async fn transform(
                     }
                 }
             } else if let Some(subschemas) = any_of {
-                for subschema in subschemas {
-                    if validate_subschema(subschema, &current, ref_registry) {
+                let skipped = skipped_branches(subschemas, &current, ref_registry, ref_resolver);
+                for (subschema, skipped) in subschemas.iter().zip(skipped) {
+                    if !skipped && validate_subschema(subschema, &current, ref_registry) {
                         current =
                             transform(ctx, subschema, ref_registry, ref_resolver, path, &current)
                                 .await?;
@@ -818,14 +828,15 @@ async fn transform(
             if let Some(items) = map.get("items")
                 && let Value::Array(_) = &current
             {
-                current = transform(ctx, items, ref_registry, ref_resolver, path, &current).await?;
+                current =
+                    transform_items(ctx, items, ref_registry, ref_resolver, path, &current).await?;
             }
             return Ok(current);
         }
         if let Some(items) = map.get("items")
             && let Value::Array(_) = message
         {
-            return transform(ctx, items, ref_registry, ref_resolver, path, message).await;
+            return transform_items(ctx, items, ref_registry, ref_resolver, path, message).await;
         }
         if let Some(reference) = map.get("$ref") {
             let Some(reference) = reference.as_str() else {
@@ -871,8 +882,14 @@ async fn transform(
             return Ok(Value::Object(new_message));
         }
     }
+    // An untyped schema lands here too, as Any, so an executor can reject it; a null value has
+    // nothing to transform.
+    let field_type = get_value_type(schema, message);
+    if field_type == FieldType::Any && message.is_null() {
+        return Ok(message.clone());
+    }
     if let Some(field_ctx) = ctx.current_field() {
-        field_ctx.set_field_type(get_type(schema));
+        field_ctx.set_field_type(field_type);
         let rule_tags = ctx
             .rule
             .tags
@@ -899,6 +916,29 @@ async fn transform(
     Ok(message.clone())
 }
 
+/// Applies an `items` schema to each element of `message`. A tuple (`items` as an array of
+/// schemas) is not walked per position: it goes to the field transform whole, as before.
+async fn transform_items(
+    ctx: &mut RuleContext,
+    items: &Value,
+    ref_registry: &Registry,
+    ref_resolver: &Resolver<'_>,
+    path: &str,
+    message: &Value,
+) -> Result<Value, SerdeError> {
+    let Value::Array(elements) = message else {
+        return Ok(message.clone());
+    };
+    if items.is_array() {
+        return transform(ctx, items, ref_registry, ref_resolver, path, message).await;
+    }
+    let mut result = Vec::with_capacity(elements.len());
+    for element in elements {
+        result.push(transform(ctx, items, ref_registry, ref_resolver, path, element).await?);
+    }
+    Ok(Value::Array(result))
+}
+
 async fn transform_field_with_ctx(
     ctx: &mut RuleContext,
     path: &str,
@@ -910,11 +950,19 @@ async fn transform_field_with_ctx(
 ) -> Result<Option<Value>, SerdeError> {
     let full_name = path.to_string() + "." + prop_name;
     let message_value = SerdeValue::Json(Value::Object(message.clone()));
+    // A `$ref` to an explicit `{}` is entered as Any, like a `{}` written in place.
+    let field_type = if is_explicit_empty(resolve_references(prop_schema, ref_resolver)) {
+        FieldType::Any
+    } else {
+        message
+            .get(prop_name)
+            .map_or_else(|| get_type(prop_schema), |v| get_value_type(prop_schema, v))
+    };
     ctx.enter_field(
         message_value,
         full_name.clone(),
         prop_name.to_string(),
-        get_type(prop_schema),
+        field_type,
         get_inline_tags(prop_schema),
         // JSON has no unscaled-decimal / bare-epoch logical types to reconstruct.
         None,
@@ -1256,7 +1304,190 @@ fn validate_subschema(subschema: &Value, message: &Value, ref_registry: &Registr
     }
 }
 
+/// Keywords that give a schema a type, or that the transform walk follows to find one. Value
+/// constraints such as `minLength` or `minItems` are not among them.
+const TYPING_KEYWORDS: &[&str] = &[
+    "type",
+    "enum",
+    "const",
+    "properties",
+    "items",
+    "allOf",
+    "anyOf",
+    "oneOf",
+    "not",
+    "if",
+    "then",
+    "else",
+    "$ref",
+];
+
+/// Whether `schema` gives no type, so its value is a variant: `true`, or an object with no
+/// typing keyword.
+fn is_untyped_schema(schema: &Value) -> bool {
+    match schema {
+        Value::Bool(b) => *b,
+        Value::Object(map) => !map.keys().any(|k| TYPING_KEYWORDS.contains(&k.as_str())),
+        _ => false,
+    }
+}
+
+/// Keywords that only annotate a schema.
+const ANNOTATION_KEYWORDS: &[&str] = &[
+    "$schema",
+    "$id",
+    "$anchor",
+    "$comment",
+    "$defs",
+    "definitions",
+    "title",
+    "description",
+    "default",
+    "examples",
+    "readOnly",
+    "writeOnly",
+    "deprecated",
+    "confluent:tags",
+];
+
+/// Whether `schema` is an explicit empty schema: `true`, or `{}` with at most annotations.
+fn is_explicit_empty(schema: &Value) -> bool {
+    match schema {
+        Value::Bool(b) => *b,
+        Value::Object(map) => map
+            .keys()
+            .all(|k| ANNOTATION_KEYWORDS.contains(&k.as_str())),
+        _ => false,
+    }
+}
+
+/// Keywords that constrain only strings. An untyped schema carrying one types a string value
+/// as a string, as Java does.
+const STRING_KEYWORDS: &[&str] = &["minLength", "maxLength", "pattern", "format"];
+
+/// The type of `message` under `schema`: an untyped schema with a string keyword types a string
+/// value as a string, and any other value as Any.
+fn get_value_type(schema: &Value, message: &Value) -> FieldType {
+    let field_type = get_type(schema);
+    if field_type == FieldType::Any
+        && message.is_string()
+        && let Value::Object(map) = schema
+        && STRING_KEYWORDS.iter().any(|k| map.contains_key(*k))
+    {
+        return FieldType::String;
+    }
+    field_type
+}
+
+/// Whether `schema` gives a type, unlike an untyped, not, conditional or false schema, or a
+/// reference left unresolved.
+fn is_concrete(schema: &Value) -> bool {
+    let Value::Object(map) = schema else {
+        return false;
+    };
+    map.keys().any(|k| {
+        TYPING_KEYWORDS.contains(&k.as_str())
+            && !matches!(k.as_str(), "not" | "if" | "then" | "else" | "$ref")
+    })
+}
+
+/// Follows `$ref`s to the schema they name. One that does not resolve, or that leads back
+/// to itself, is returned as it is.
+fn resolve_references<'r>(schema: &'r Value, resolver: &Resolver<'r>) -> &'r Value {
+    resolve_references_scoped(schema, resolver).0
+}
+
+/// Like `resolve_references`, also returning the resolver scoped to the schema reached.
+fn resolve_references_scoped<'r>(
+    schema: &'r Value,
+    resolver: &Resolver<'r>,
+) -> (&'r Value, Resolver<'r>) {
+    let mut schema = schema;
+    let mut resolver = resolver.clone();
+    let mut seen = HashSet::new();
+    while let Some(Value::String(reference)) = schema.get("$ref") {
+        if !seen.insert(schema as *const Value) {
+            break;
+        }
+        let Ok(resolved) = resolver.lookup(reference) else {
+            break;
+        };
+        let (contents, next, _) = resolved.into_inner();
+        schema = contents;
+        resolver = next;
+    }
+    (schema, resolver)
+}
+
+/// Whether an anyOf/oneOf branch gives a type to transform the value as: not an untyped schema,
+/// an array without a single items schema (or a tuple), or an object without declared properties.
+fn is_concrete_branch(schema: &Value) -> bool {
+    if !is_concrete(schema) {
+        return false;
+    }
+    match get_type(schema) {
+        FieldType::Array => matches!(schema.get("items"), Some(Value::Object(_) | Value::Bool(_))),
+        FieldType::Map => false,
+        _ => true,
+    }
+}
+
+/// Whether an explicit `{}`/`true` can be reached from `schema` through `$ref`s and combinators.
+fn reaches_explicit_empty<'r>(
+    schema: &'r Value,
+    resolver: &Resolver<'r>,
+    seen: &mut HashSet<*const Value>,
+) -> bool {
+    let (schema, resolver) = resolve_references_scoped(schema, resolver);
+    if is_explicit_empty(schema) {
+        return true;
+    }
+    if !seen.insert(schema as *const Value) {
+        return false;
+    }
+    ["allOf", "anyOf", "oneOf"]
+        .iter()
+        .any(|k| match schema.get(*k) {
+            Some(Value::Array(subschemas)) => subschemas
+                .iter()
+                .any(|s| reaches_explicit_empty(s, &resolver, seen)),
+            _ => false,
+        })
+}
+
+/// Which anyOf/oneOf branches the transform walk skips: a valid branch that is not concrete
+/// when another valid branch is, unless an explicit `{}`/`true` can be reached from it.
+fn skipped_branches(
+    subschemas: &[Value],
+    message: &Value,
+    ref_registry: &Registry,
+    ref_resolver: &Resolver<'_>,
+) -> Vec<bool> {
+    let valid: Vec<bool> = subschemas
+        .iter()
+        .map(|s| validate_subschema(s, message, ref_registry))
+        .collect();
+    let concrete: Vec<bool> = subschemas
+        .iter()
+        .map(|s| is_concrete_branch(resolve_references(s, ref_resolver)))
+        .collect();
+    let typed = valid.iter().zip(&concrete).any(|(v, c)| *v && *c);
+    subschemas
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            typed
+                && valid[i]
+                && !concrete[i]
+                && !reaches_explicit_empty(s, ref_resolver, &mut HashSet::new())
+        })
+        .collect()
+}
+
 fn get_type(schema: &Value) -> FieldType {
+    if is_untyped_schema(schema) {
+        return FieldType::Any;
+    }
     let mut schema_type = "null";
     if let Value::Object(schema) = schema {
         // `const` takes any JSON value and `enum` is always an array, so both are matched
@@ -1324,6 +1555,7 @@ mod tests {
     use crate::rules::encryption::localkms::local_driver::LocalKmsDriver;
     use crate::serdes::config::SchemaSelector;
     use crate::serdes::serde::{SerdeFormat, SerdeHeaders, header_schema_id_serializer};
+    use base64::prelude::BASE64_STANDARD;
     use std::collections::BTreeMap;
 
     #[tokio::test]
@@ -2422,6 +2654,186 @@ mod tests {
         assert_eq!(obj2, obj);
     }
 
+    /// Registers `profile_schema` as a property with an ENCRYPT rule on PII, serializes
+    /// `{"id": "1", "profile": profile}`, and reads it back. Returns the written and read values.
+    async fn items_encryption_round_trip(
+        profile_schema: &str,
+        profile: &str,
+    ) -> Result<(Value, Value, Value), SerdeError> {
+        LocalKmsDriver::register();
+
+        let client_conf = ClientConfig::new(vec!["mock://".to_string()]);
+        let client = MockSchemaRegistryClient::new(client_conf);
+        let rule_conf = HashMap::from([("secret".to_string(), "mysecret".to_string())]);
+        let ser_conf = SerializerConfig::new(
+            false,
+            Some(SchemaSelector::LatestVersion),
+            false,
+            false,
+            rule_conf,
+        );
+        let rule = Rule {
+            name: "test-encrypt".to_string(),
+            doc: None,
+            kind: Some(Kind::Transform),
+            mode: Some(Mode::WriteRead),
+            r#type: "ENCRYPT".to_string(),
+            tags: Some(vec!["PII".to_string()]),
+            params: Some(BTreeMap::from([
+                ("encrypt.kek.name".to_string(), "kek1".to_string()),
+                ("encrypt.kms.type".to_string(), "local-kms".to_string()),
+                ("encrypt.kms.key.id".to_string(), "mykey".to_string()),
+            ])),
+            expr: None,
+            on_success: None,
+            on_failure: Some("ERROR,NONE".to_string()),
+            disabled: None,
+        };
+        let rule_set = RuleSet {
+            migration_rules: None,
+            domain_rules: Some(vec![rule]),
+            encoding_rules: None,
+            enable_at: None,
+        };
+        let schema = Schema {
+            schema_type: Some("JSON".to_string()),
+            references: None,
+            metadata: None,
+            rule_set: Some(Box::new(rule_set)),
+            schema: format!(
+                r#"{{"type": "object", "properties": {{"id": {{"type": "string"}}, "profile": {profile_schema}}}}}"#
+            ),
+        };
+        client
+            .register_schema("test-value", &schema, false)
+            .await
+            .unwrap();
+        let rule_registry = RuleRegistry::new();
+        rule_registry.register_executor(FieldEncryptionExecutor::<MockDekRegistryClient>::new(
+            FakeClock::new(0),
+        ));
+        let ser =
+            JsonSerializer::new(&client, None, Some(rule_registry.clone()), ser_conf).unwrap();
+        let ser_ctx = SerializationContext {
+            topic: "test".to_string(),
+            serde_type: SerdeType::Value,
+            serde_format: SerdeFormat::Json,
+            headers: None,
+        };
+        let obj: Value =
+            serde_json::from_str(&format!(r#"{{"id": "1", "profile": {profile}}}"#)).unwrap();
+        let bytes = ser.serialize(&ser_ctx, obj.clone()).await?;
+        let written: Value = serde_json::from_slice(&bytes[5..]).unwrap();
+        let deser = JsonDeserializer::new(
+            &client,
+            Some(rule_registry.clone()),
+            DeserializerConfig::default(),
+        )
+        .unwrap();
+        let obj2 = deser.deserialize(&ser_ctx, &bytes).await?;
+        Ok((obj, written, obj2))
+    }
+
+    /// Whether `written` is `plaintext` encrypted exactly once: AES-GCM adds a 12-byte nonce and
+    /// a 16-byte tag, and a second encryption would cover the base64 of the first.
+    fn is_encrypted_once(written: &Value, plaintext: &str) -> bool {
+        written
+            .as_str()
+            .and_then(|s| BASE64_STANDARD.decode(s).ok())
+            .is_some_and(|c| c.len() == plaintext.len() + 28)
+    }
+
+    #[tokio::test]
+    async fn test_encryption_array_items() {
+        let (obj, written, obj2) = items_encryption_round_trip(
+            r#"{"type": "array", "items": {"type": "string"}, "confluent:tags": ["PII"]}"#,
+            r#"["secret", "x"]"#,
+        )
+        .await
+        .unwrap();
+        assert!(is_encrypted_once(&written["profile"][0], "secret"));
+        assert!(is_encrypted_once(&written["profile"][1], "x"));
+        assert_eq!(obj2, obj);
+    }
+
+    /// The `items` schema applies to each element; the whole array was once encrypted as "".
+    #[tokio::test]
+    async fn test_encryption_nested_array_items() {
+        let (obj, written, obj2) = items_encryption_round_trip(
+            r#"{"type": "array", "items": {"type": "array", "items": {"type": "string"}}, "confluent:tags": ["PII"]}"#,
+            r#"[["a", "b"]]"#,
+        )
+        .await
+        .unwrap();
+        assert!(is_encrypted_once(&written["profile"][0][0], "a"));
+        assert!(is_encrypted_once(&written["profile"][0][1], "b"));
+        assert_eq!(obj2, obj);
+    }
+
+    /// Each element is matched against the item schema's anyOf and properties, so `a` is found.
+    #[tokio::test]
+    async fn test_encryption_array_items_any_of() {
+        let (obj, written, obj2) = items_encryption_round_trip(
+            r#"{"type": "array", "items": {"type": "object", "properties": {"a": {"type": "string", "confluent:tags": ["PII"]}, "b": {"type": "string"}}, "anyOf": [{"required": ["a"]}, {"required": ["b"]}]}}"#,
+            r#"[{"a": "secret", "b": "x"}]"#,
+        )
+        .await
+        .unwrap();
+        assert!(is_encrypted_once(&written["profile"][0]["a"], "secret"));
+        assert_eq!(written["profile"][0]["b"], "x");
+        assert_eq!(obj2, obj);
+    }
+
+    #[tokio::test]
+    async fn test_encryption_untagged_arrays_unchanged() {
+        let rows = [
+            (r#"{"type": "array"}"#, r#"[1, null, "x"]"#),
+            (
+                r#"{"type": "array", "items": [{"type": "string"}, {}]}"#,
+                r#"["a", null]"#,
+            ),
+            (
+                r#"{"type": "array", "items": [{"type": "array", "items": {"type": "string"}}]}"#,
+                r#"[["a", "b"]]"#,
+            ),
+            (
+                r#"{"type": "array", "items": {"type": "array", "items": {"type": "string"}}}"#,
+                r#"[["a", "b"]]"#,
+            ),
+            (
+                r#"{"type": "array", "items": {"type": ["string", "null"]}}"#,
+                r#"["a", null]"#,
+            ),
+            (
+                r#"{"type": "array"}"#,
+                r#"[{"k": [1, 2]}, [3, [4]], 1.5, true]"#,
+            ),
+            (
+                r#"{"type": "object"}"#,
+                r#"{"a": null, "b": [1, null], "c": {"d": "x"}}"#,
+            ),
+            (r#"{"items": {"type": "string"}}"#, r#"{"ssn": "secret"}"#),
+        ];
+        for (schema, profile) in rows {
+            let (obj, written, obj2) = items_encryption_round_trip(schema, profile).await.unwrap();
+            assert_eq!(written, obj, "{schema}");
+            assert_eq!(obj2, obj, "{schema}");
+        }
+    }
+
+    /// A non-string under a string field fails the write rather than encrypting "".
+    #[tokio::test]
+    async fn test_encryption_non_string_value_rejected() {
+        let err =
+            items_encryption_round_trip(r#"{"type": "string", "confluent:tags": ["PII"]}"#, "42")
+                .await
+                .expect_err("a number must not be encrypted as a string");
+        assert!(
+            err.to_string().contains("unsupported field type STRING"),
+            "unexpected error: {err}"
+        );
+    }
+
     #[tokio::test]
     async fn test_payload_encryption() {
         LocalKmsDriver::register();
@@ -2649,6 +3061,453 @@ mod tests {
         .unwrap();
 
         let obj2 = deser.deserialize(&ser_ctx, &bytes).await.unwrap();
+        assert_eq!(obj2, obj);
+    }
+
+    /// Registers `schema_str` with an ENCRYPT rule on `tag`, serializes `obj` and reads it back.
+    async fn encryption_round_trip(
+        schema_str: &str,
+        tag: &str,
+        obj: &Value,
+    ) -> Result<(Vec<u8>, Value), SerdeError> {
+        LocalKmsDriver::register();
+
+        let client_conf = ClientConfig::new(vec!["mock://".to_string()]);
+        let client = MockSchemaRegistryClient::new(client_conf);
+        let rule_conf = HashMap::from([("secret".to_string(), "mysecret".to_string())]);
+        let ser_conf = SerializerConfig::new(
+            false,
+            Some(SchemaSelector::LatestVersion),
+            false,
+            true,
+            rule_conf,
+        );
+        let rule = Rule {
+            name: "test-encrypt".to_string(),
+            doc: None,
+            kind: Some(Kind::Transform),
+            mode: Some(Mode::WriteRead),
+            r#type: "ENCRYPT".to_string(),
+            tags: Some(vec![tag.to_string()]),
+            params: Some(BTreeMap::from([
+                ("encrypt.kek.name".to_string(), "kek1".to_string()),
+                ("encrypt.kms.type".to_string(), "local-kms".to_string()),
+                ("encrypt.kms.key.id".to_string(), "mykey".to_string()),
+            ])),
+            expr: None,
+            on_success: None,
+            on_failure: Some("ERROR,NONE".to_string()),
+            disabled: None,
+        };
+        let rule_set = RuleSet {
+            migration_rules: None,
+            domain_rules: Some(vec![rule]),
+            encoding_rules: None,
+            enable_at: None,
+        };
+        let schema = Schema {
+            schema_type: Some("JSON".to_string()),
+            references: None,
+            metadata: None,
+            rule_set: Some(Box::new(rule_set)),
+            schema: schema_str.to_string(),
+        };
+        client
+            .register_schema("test-value", &schema, false)
+            .await
+            .unwrap();
+        let rule_registry = RuleRegistry::new();
+        rule_registry.register_executor(FieldEncryptionExecutor::<MockDekRegistryClient>::new(
+            FakeClock::new(0),
+        ));
+        let ser =
+            JsonSerializer::new(&client, None, Some(rule_registry.clone()), ser_conf).unwrap();
+        let ser_ctx = SerializationContext {
+            topic: "test".to_string(),
+            serde_type: SerdeType::Value,
+            serde_format: SerdeFormat::Json,
+            headers: None,
+        };
+        let bytes = ser.serialize(&ser_ctx, obj.clone()).await?;
+        let deser = JsonDeserializer::new(
+            &client,
+            Some(rule_registry.clone()),
+            DeserializerConfig::default(),
+        )
+        .unwrap();
+        let obj2 = deser.deserialize(&ser_ctx, &bytes).await?;
+        Ok((bytes, obj2))
+    }
+
+    fn variant_schema(profile_schema: &str) -> String {
+        format!(
+            r#"{{"type": "object", "properties": {{"id": {{"type": "string"}}, "profile": {profile_schema}}}}}"#
+        )
+    }
+
+    fn variant_message(profile: &str) -> Value {
+        serde_json::from_str(&format!(r#"{{"id": "1", "profile": {profile}}}"#)).unwrap()
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// A variant (an empty schema) has no type to encrypt as, so a tagged one is rejected
+    /// rather than written in plaintext.
+    async fn assert_variant_encryption_rejected(profile_schema: &str, profile: &str) {
+        let result = encryption_round_trip(
+            &variant_schema(profile_schema),
+            "PII",
+            &variant_message(profile),
+        )
+        .await;
+        let err = result.expect_err("a tagged variant must not be written");
+        assert!(
+            err.to_string().contains("unsupported field type ANY"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_encryption_variant_rejected() {
+        assert_variant_encryption_rejected(
+            r#"{"confluent:tags": ["PII"]}"#,
+            r#"{"ssn": "123-45-6789"}"#,
+        )
+        .await;
+    }
+
+    /// The nullable shape Flink emits for VARIANT.
+    #[tokio::test]
+    async fn test_encryption_nullable_variant_rejected() {
+        let schema = r#"{"anyOf": [{"type": "null"}, {}], "confluent:tags": ["PII"]}"#;
+        for profile in [r#"{"ssn": "123-45-6789"}"#, r#""123-45-6789""#, "42", "[1]"] {
+            assert_variant_encryption_rejected(schema, profile).await;
+        }
+    }
+
+    /// A variant property takes its tagged object's tag, unlike its string sibling.
+    #[tokio::test]
+    async fn test_encryption_variant_in_tagged_object_rejected() {
+        assert_variant_encryption_rejected(
+            r#"{"type": "object", "confluent:tags": ["PII"], "properties": {"name": {"type": "string"}, "extra": {}}}"#,
+            r#"{"name": "bob", "extra": {"ssn": "123-45-6789"}}"#,
+        )
+        .await;
+    }
+
+    /// A `$ref` to `{}` is a variant too, so it takes its tagged object's tag; a null passes.
+    #[tokio::test]
+    async fn test_encryption_variant_by_reference_in_tagged_object_rejected() {
+        let schema = r##"{"type": "object", "definitions": {"Any": {}}, "properties": {"id": {"type": "string"}, "profile": {"type": "object", "confluent:tags": ["PII"], "properties": {"name": {"type": "string"}, "extra": {"$ref": "#/definitions/Any"}}}}}"##;
+        let obj = variant_message(r#"{"name": "bob", "extra": {"ssn": "123-45-6789"}}"#);
+        let err = encryption_round_trip(schema, "PII", &obj)
+            .await
+            .expect_err("a tagged variant must not be written");
+        assert!(
+            err.to_string().contains("unsupported field type ANY"),
+            "unexpected error: {err}"
+        );
+
+        let obj = variant_message(r#"{"name": "bob", "extra": null}"#);
+        let (_, obj2) = encryption_round_trip(schema, "PII", &obj).await.unwrap();
+        assert_eq!(obj2, obj);
+    }
+
+    #[tokio::test]
+    async fn test_encryption_variant_in_tagged_array_rejected() {
+        assert_variant_encryption_rejected(
+            r#"{"type": "array", "confluent:tags": ["PII"], "items": {}}"#,
+            r#"[{"ssn": "123-45-6789"}]"#,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_encryption_variant_in_combined_rejected() {
+        assert_variant_encryption_rejected(
+            r#"{"anyOf": [{}, {"type": "string"}], "confluent:tags": ["PII"]}"#,
+            r#"{"ssn": "123-45-6789"}"#,
+        )
+        .await;
+    }
+
+    /// Neither conjunct gives a type, so the field is still a variant.
+    #[tokio::test]
+    async fn test_encryption_variant_all_of_not_null_rejected() {
+        assert_variant_encryption_rejected(
+            r#"{"allOf": [{}, {"not": {"type": "null"}}], "confluent:tags": ["PII"]}"#,
+            r#"{"ssn": "123-45-6789"}"#,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_encryption_variant_null_allowed() {
+        let obj = variant_message("null");
+        let (_, obj2) = encryption_round_trip(
+            &variant_schema(r#"{"confluent:tags": ["PII"]}"#),
+            "PII",
+            &obj,
+        )
+        .await
+        .unwrap();
+        assert_eq!(obj2, obj);
+    }
+
+    #[tokio::test]
+    async fn test_encryption_variant_with_other_tag_allowed() {
+        let obj = variant_message(r#"{"ssn": "123-45-6789"}"#);
+        let (_, obj2) = encryption_round_trip(
+            &variant_schema(r#"{"confluent:tags": ["PII"]}"#),
+            "PII2",
+            &obj,
+        )
+        .await
+        .unwrap();
+        assert_eq!(obj2, obj);
+    }
+
+    /// An empty conjunct adds no constraint, so the string conjunct decides the type.
+    #[tokio::test]
+    async fn test_encryption_empty_conjunct() {
+        let obj = variant_message(r#""secret""#);
+        let (bytes, obj2) = encryption_round_trip(
+            &variant_schema(r#"{"allOf": [{}, {"type": "string"}], "confluent:tags": ["PII"]}"#),
+            "PII",
+            &obj,
+        )
+        .await
+        .unwrap();
+        assert!(!contains(&bytes, b"secret"));
+        assert_eq!(obj2, obj);
+    }
+
+    #[tokio::test]
+    async fn test_encryption_empty_conjunct_by_reference() {
+        let schema = r##"{"type": "object", "definitions": {"Any": {}}, "properties": {"id": {"type": "string"}, "profile": {"allOf": [{"$ref": "#/definitions/Any"}, {"type": "string"}], "confluent:tags": ["PII"]}}}"##;
+        let obj = variant_message(r#""secret""#);
+        let (bytes, obj2) = encryption_round_trip(schema, "PII", &obj).await.unwrap();
+        assert!(!contains(&bytes, b"secret"));
+        assert_eq!(obj2, obj);
+    }
+
+    /// Whether `bytes` hold `profile` encrypted once: AES-GCM adds a 12-byte nonce and a 16-byte
+    /// tag, and a second encryption would cover the base64 of the first.
+    fn profile_encrypted_once(bytes: &[u8], plaintext: &str) -> bool {
+        let written: Value = serde_json::from_slice(&bytes[5..]).unwrap();
+        let ciphertext = BASE64_STANDARD
+            .decode(written["profile"].as_str().expect("a string ciphertext"))
+            .unwrap();
+        ciphertext.len() == plaintext.len() + 28
+    }
+
+    /// Encrypts a string `profile` under `profile_schema` and reads it back.
+    async fn assert_string_encrypted(profile_schema: &str, plaintext: &str) {
+        let obj = variant_message(&Value::String(plaintext.to_string()).to_string());
+        let (bytes, obj2) = encryption_round_trip(&variant_schema(profile_schema), "PII", &obj)
+            .await
+            .unwrap();
+        assert!(profile_encrypted_once(&bytes, plaintext));
+        assert_eq!(obj2, obj);
+    }
+
+    /// A string keyword on an untyped schema types a string value as a string; any other value
+    /// is still a variant.
+    #[tokio::test]
+    async fn test_encryption_typeless_string_constraint() {
+        let schema = r#"{"minLength": 3, "confluent:tags": ["PII"]}"#;
+        assert_string_encrypted(schema, "secret").await;
+        for profile in [r#"{"ssn": "secret"}"#, "42", r#"["secret"]"#] {
+            assert_variant_encryption_rejected(schema, profile).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_encryption_typeless_format() {
+        let schema = r#"{"format": "email", "confluent:tags": ["PII"]}"#;
+        assert_string_encrypted(schema, "secret@x.io").await;
+        assert_variant_encryption_rejected(schema, "42").await;
+    }
+
+    // The serializer validates the written ciphertext, so these constraints must accept base64.
+    #[tokio::test]
+    async fn test_encryption_typeless_pattern() {
+        assert_string_encrypted(
+            r#"{"pattern": "^[A-Za-z0-9+/=]+$", "confluent:tags": ["PII"]}"#,
+            "secret",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_encryption_typeless_max_length() {
+        assert_string_encrypted(r#"{"maxLength": 100, "confluent:tags": ["PII"]}"#, "secret").await;
+    }
+
+    #[tokio::test]
+    async fn test_encryption_typeless_mixed_constraints() {
+        let schema = r#"{"minLength": 3, "minimum": 1, "confluent:tags": ["PII"]}"#;
+        assert_string_encrypted(schema, "secret").await;
+        assert_variant_encryption_rejected(schema, "42").await;
+    }
+
+    #[tokio::test]
+    async fn test_encryption_typeless_array_constraint_rejected() {
+        assert_variant_encryption_rejected(
+            r#"{"minItems": 1, "confluent:tags": ["PII"]}"#,
+            r#"["secret"]"#,
+        )
+        .await;
+    }
+
+    /// No string keyword, so a string value is still a variant.
+    #[tokio::test]
+    async fn test_encryption_typeless_array_constraint_string_rejected() {
+        assert_variant_encryption_rejected(
+            r#"{"minItems": 1, "confluent:tags": ["PII"]}"#,
+            r#""secret""#,
+        )
+        .await;
+    }
+
+    /// `properties` gives a type, so the walk descends and encrypts the tagged property.
+    #[tokio::test]
+    async fn test_encryption_typeless_container() {
+        let obj = variant_message(r#"{"name": "secret"}"#);
+        let (bytes, obj2) = encryption_round_trip(
+            &variant_schema(
+                r#"{"properties": {"name": {"type": "string", "confluent:tags": ["PII"]}}}"#,
+            ),
+            "PII",
+            &obj,
+        )
+        .await
+        .unwrap();
+        assert!(!contains(&bytes, b"secret"));
+        assert_eq!(obj2, obj);
+    }
+
+    /// A valid anyOf branch that gives no type is skipped beside one that does, so the string is
+    /// encrypted once, even where the ciphertext no longer satisfies the skipped branch.
+    #[tokio::test]
+    async fn test_encryption_any_of_typeless_branch_skipped() {
+        for profile_schema in [
+            r#"{"anyOf": [{"maxLength": 10}, {"type": "string"}], "confluent:tags": ["PII"]}"#,
+            r#"{"anyOf": [{"type": "string"}, {"minLength": 3}], "confluent:tags": ["PII"]}"#,
+        ] {
+            assert_string_encrypted(profile_schema, "secret").await;
+        }
+    }
+
+    /// A branch reaching an explicit `{}` is never skipped.
+    #[tokio::test]
+    async fn test_encryption_any_of_empty_branch_rejected() {
+        assert_variant_encryption_rejected(
+            r#"{"anyOf": [{"type": "string"}, {}], "confluent:tags": ["PII"]}"#,
+            r#""secret""#,
+        )
+        .await;
+        assert_variant_encryption_rejected(
+            r#"{"anyOf": [{"type": "object", "properties": {"label": {"type": "string"}}}, {"anyOf": [{}, {"not": {"type": "null"}}]}], "confluent:tags": ["PII"]}"#,
+            r#"{"label": "public", "ssn": "123-45-6789"}"#,
+        )
+        .await;
+        assert_variant_encryption_rejected(
+            r#"{"allOf": [{"type": "string"}, {"allOf": [{}]}], "confluent:tags": ["PII"]}"#,
+            r#""secret""#,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_encryption_typeless_conjunct() {
+        let obj = variant_message(r#""secret""#);
+        let (bytes, obj2) = encryption_round_trip(
+            &variant_schema(
+                r#"{"allOf": [{"minLength": 3}, {"type": "string"}], "confluent:tags": ["PII"]}"#,
+            ),
+            "PII",
+            &obj,
+        )
+        .await
+        .unwrap();
+        assert!(profile_encrypted_once(&bytes, "secret"));
+        assert_eq!(obj2, obj);
+    }
+
+    /// Registers `schema_str` with a CEL_FIELD rule on PII, serializes `obj` and reads it back.
+    async fn cel_field_round_trip(schema_str: &str, expr: &str, obj: &Value) -> Value {
+        let client_conf = ClientConfig::new(vec!["mock://".to_string()]);
+        let client = MockSchemaRegistryClient::new(client_conf);
+        let ser_conf = SerializerConfig::new(
+            false,
+            Some(SchemaSelector::LatestVersion),
+            false,
+            true,
+            HashMap::new(),
+        );
+        let rule = Rule {
+            name: "test-cel".to_string(),
+            doc: None,
+            kind: Some(Kind::Transform),
+            mode: Some(Mode::Write),
+            r#type: "CEL_FIELD".to_string(),
+            tags: Some(vec!["PII".to_string()]),
+            params: None,
+            expr: Some(expr.to_string()),
+            on_success: None,
+            on_failure: None,
+            disabled: None,
+        };
+        let rule_set = RuleSet {
+            migration_rules: None,
+            domain_rules: Some(vec![rule]),
+            encoding_rules: None,
+            enable_at: None,
+        };
+        let schema = Schema {
+            schema_type: Some("JSON".to_string()),
+            references: None,
+            metadata: None,
+            rule_set: Some(Box::new(rule_set)),
+            schema: schema_str.to_string(),
+        };
+        client
+            .register_schema("test-value", &schema, false)
+            .await
+            .unwrap();
+        let rule_registry = RuleRegistry::new();
+        rule_registry.register_executor(CelFieldExecutor::new());
+        let ser =
+            JsonSerializer::new(&client, None, Some(rule_registry.clone()), ser_conf).unwrap();
+        let ser_ctx = SerializationContext {
+            topic: "test".to_string(),
+            serde_type: SerdeType::Value,
+            serde_format: SerdeFormat::Json,
+            headers: None,
+        };
+        let bytes = ser.serialize(&ser_ctx, obj.clone()).await.unwrap();
+        let deser = JsonDeserializer::new(
+            &client,
+            Some(rule_registry.clone()),
+            DeserializerConfig::default(),
+        )
+        .unwrap();
+        deser.deserialize(&ser_ctx, &bytes).await.unwrap()
+    }
+
+    /// CEL_FIELD sees a string under a string keyword, and skips any other value as a variant.
+    #[tokio::test]
+    async fn test_cel_field_typeless_string_constraint() {
+        let schema = variant_schema(r#"{"minLength": 3, "confluent:tags": ["PII"]}"#);
+        let obj = variant_message(r#""secret""#);
+        let obj2 = cel_field_round_trip(&schema, "value + '-x'", &obj).await;
+        assert_eq!(obj2, variant_message(r#""secret-x""#));
+
+        let obj = variant_message(r#"{"ssn": "secret"}"#);
+        let obj2 = cel_field_round_trip(&schema, "value + '-x'", &obj).await;
         assert_eq!(obj2, obj);
     }
 
