@@ -804,7 +804,11 @@ impl<T: Client> EncryptionExecutorTransform<'_, T> {
 
     fn to_bytes(&self, field_type: FieldType, value: &SerdeValue) -> Option<Vec<u8>> {
         match field_type {
-            FieldType::String => Some(value.as_string().as_bytes().to_vec()),
+            // A JSON value that is not a string has no string to encrypt.
+            FieldType::String => match value {
+                SerdeValue::Json(v) if !v.is_string() => None,
+                _ => Some(value.as_string().as_bytes().to_vec()),
+            },
             FieldType::Bytes => Some(value.as_bytes()),
             _ => None,
         }
